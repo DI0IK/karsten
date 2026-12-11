@@ -22,7 +22,7 @@ pub struct Fmp4Muxer {
 
 unsafe extern "C" fn avio_write_cb(
     opaque: *mut std::ffi::c_void,
-    buf: *mut u8,
+    buf: *const u8,
     buf_size: std::os::raw::c_int,
 ) -> std::os::raw::c_int {
     if opaque.is_null() || buf.is_null() || buf_size <= 0 {
@@ -58,13 +58,17 @@ impl Fmp4Muxer {
             let io_buf_size = 64 * 1024;
             let io_buf = ffi::av_malloc(io_buf_size) as *mut u8;
             let broadcaster_ptr = Box::into_raw(Box::new(broadcaster));
+            // FFmpeg 6 uses *mut u8 and FFmpeg 7 uses *const u8 for write_packet;
+            // both have identical C ABI and avio_write_cb only reads from `buf`.
+            #[allow(clippy::missing_transmute_annotations)]
+            let write_cb = std::mem::transmute(avio_write_cb as *const ());
             let avio_ctx = ffi::avio_alloc_context(
                 io_buf,
                 io_buf_size as i32,
                 1,
                 broadcaster_ptr as *mut std::ffi::c_void,
                 None,
-                Some(avio_write_cb),
+                Some(write_cb),
                 None,
             );
             if avio_ctx.is_null() {
