@@ -146,7 +146,13 @@ impl Daemon {
         mode: CaptureMode,
         audio: bool,
     ) -> Result<()> {
-        let _ = self.disconnect_internal().await;
+        let needs_disconnect = {
+            let st = self.state.lock().await;
+            st.active_pipeline.is_some() || st.active_backend_idx.is_some()
+        };
+        if needs_disconnect {
+            let _ = self.disconnect_internal().await;
+        }
 
         let (backend_idx, sink) = self
             .find_backend_for_sink(&sink_id)
@@ -297,9 +303,12 @@ impl Daemon {
                             let res = self.backends[idx].request_pin(&sink.id).await;
                             let resp = match res {
                                 Ok(()) => Response::Ok,
-                                Err(e) => Response::Error {
-                                    message: e.to_string(),
-                                },
+                                Err(e) => {
+                                    error!("RequestPin failed for {}: {e:#}", sink.id);
+                                    Response::Error {
+                                        message: e.to_string(),
+                                    }
+                                }
                             };
                             write_json(&mut write_half, &resp).await?;
                         }
@@ -322,9 +331,16 @@ impl Daemon {
                 } => {
                     let resp = match self.handle_connect(sink_id, pin, mode, audio).await {
                         Ok(()) => Response::Ok,
-                        Err(e) => Response::Error {
-                            message: e.to_string(),
-                        },
+                        Err(e) => {
+                            error!("Connect failed: {e:#}");
+                            self.set_state(CastState::Error {
+                                message: format!("{e:#}"),
+                            })
+                            .await;
+                            Response::Error {
+                                message: format!("{e:#}"),
+                            }
+                        }
                     };
                     write_json(&mut write_half, &resp).await?;
                 }

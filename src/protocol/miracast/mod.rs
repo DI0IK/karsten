@@ -81,7 +81,6 @@ impl SinkBackend for MiracastBackend {
         audio: bool,
         events: mpsc::UnboundedSender<BackendEvent>,
     ) -> Result<(MediaTarget, mpsc::UnboundedReceiver<MediaControl>)> {
-        let _ = self.stop_discovery().await;
         let _ = events.send(BackendEvent::StageUpdate("Connecting Wi-Fi Direct".into()));
 
         // Start RTSP listener BEFORE/CONCURRENTLY with P2P activation so we don't miss sink connect

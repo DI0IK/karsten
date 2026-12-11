@@ -113,7 +113,11 @@ async fn event_loop(
     app: &mut App,
     ev_rx: &mut mpsc::UnboundedReceiver<DaemonEvent>,
 ) -> Result<()> {
+    let (notice_tx, mut notice_rx) = mpsc::unbounded_channel::<String>();
     loop {
+        while let Ok(msg) = notice_rx.try_recv() {
+            app.notice = Some(msg);
+        }
         while let Ok(ev) = ev_rx.try_recv() {
             match ev {
                 DaemonEvent::SinksUpdated { sinks } => {
@@ -165,14 +169,27 @@ async fn event_loop(
                             let audio = app.audio;
                             app.notice = Some(format!("Connecting to {}...", sink.name));
                             // Spawn connect so TUI stays responsive
+                            let tx = notice_tx.clone();
                             tokio::spawn(async move {
-                                let _ = send_request(&Request::Connect {
+                                match send_request(&Request::Connect {
                                     sink_id: sink.id,
                                     pin,
                                     mode,
                                     audio,
                                 })
-                                .await;
+                                .await
+                                {
+                                    Ok(Response::Ok) => {
+                                        let _ = tx.send("Streaming started".into());
+                                    }
+                                    Ok(Response::Error { message }) => {
+                                        let _ = tx.send(format!("Error: {message}"));
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(format!("IPC error: {e}"));
+                                    }
+                                    _ => {}
+                                }
                             });
                         }
                         _ => {}
@@ -225,14 +242,27 @@ async fn event_loop(
                                     "Connecting to {} (Push-Button)...",
                                     sink.name
                                 ));
+                                let tx = notice_tx.clone();
                                 tokio::spawn(async move {
-                                    let _ = send_request(&Request::Connect {
+                                    match send_request(&Request::Connect {
                                         sink_id: sink.id,
                                         pin: None,
                                         mode,
                                         audio,
                                     })
-                                    .await;
+                                    .await
+                                    {
+                                        Ok(Response::Ok) => {
+                                            let _ = tx.send("Streaming started".into());
+                                        }
+                                        Ok(Response::Error { message }) => {
+                                            let _ = tx.send(format!("Error: {message}"));
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(format!("IPC error: {e}"));
+                                        }
+                                        _ => {}
+                                    }
                                 });
                             } else {
                                 let sink_id = sink.id.clone();
@@ -240,8 +270,13 @@ async fn event_loop(
                                     "Sent PIN discovery request to {}",
                                     sink.name
                                 ));
+                                let tx = notice_tx.clone();
                                 tokio::spawn(async move {
-                                    let _ = send_request(&Request::RequestPin { sink_id }).await;
+                                    if let Ok(Response::Error { message }) =
+                                        send_request(&Request::RequestPin { sink_id }).await
+                                    {
+                                        let _ = tx.send(format!("PIN request error: {message}"));
+                                    }
                                 });
                                 app.pin_modal = Some(PinModal {
                                     sink,
