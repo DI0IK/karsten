@@ -1,0 +1,120 @@
+pub mod nm_p2p;
+pub mod rtsp;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use tokio::sync::{Mutex, mpsc, oneshot};
+use zbus::zvariant::OwnedObjectPath;
+
+use crate::protocol::{BackendEvent, MediaControl, MediaTarget, SinkBackend};
+use crate::types::{SinkInfo, SinkProtocol};
+
+use self::nm_p2p::NmP2pClient;
+
+pub struct MiracastBackend {
+    nm: Arc<NmP2pClient>,
+    active_conn: Mutex<Option<OwnedObjectPath>>,
+    stop_watch: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl MiracastBackend {
+    pub async fn new() -> Result<Self> {
+        Ok(Self {
+            nm: Arc::new(NmP2pClient::new().await?),
+            active_conn: Mutex::new(None),
+            stop_watch: Mutex::new(None),
+        })
+    }
+}
+
+#[async_trait]
+impl SinkBackend for MiracastBackend {
+    fn protocol(&self) -> SinkProtocol {
+        SinkProtocol::MiracastP2p
+    }
+
+    async fn start_discovery(&self, events: mpsc::UnboundedSender<BackendEvent>) -> Result<()> {
+        self.nm.start_find().await?;
+
+        let (stop_tx, stop_rx) = oneshot::channel();
+        *self.stop_watch.lock().await = Some(stop_tx);
+
+        let nm = Arc::clone(&self.nm);
+        let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            nm.watch_peers(peer_tx, stop_rx).await;
+        });
+
+        tokio::spawn(async move {
+            while let Some(sinks) = peer_rx.recv().await {
+                if events.send(BackendEvent::SinksChanged(sinks)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    async fn stop_discovery(&self) -> Result<()> {
+        if let Some(tx) = self.stop_watch.lock().await.take() {
+            let _ = tx.send(());
+        }
+        self.nm.stop_find().await
+    }
+
+    async fn list_sinks(&self) -> Result<Vec<SinkInfo>> {
+        let peers = self.nm.list_peers().await?;
+        Ok(peers.into_iter().map(|p| p.info).collect())
+    }
+
+    async fn request_pin(&self, sink_id: &str) -> Result<()> {
+        self.nm.request_pin(sink_id).await
+    }
+
+    async fn connect(
+        &self,
+        sink_id: &str,
+        pin: Option<&str>,
+        audio: bool,
+        events: mpsc::UnboundedSender<BackendEvent>,
+    ) -> Result<(MediaTarget, mpsc::UnboundedReceiver<MediaControl>)> {
+        let _ = self.stop_discovery().await;
+        let _ = events.send(BackendEvent::StageUpdate("Connecting Wi-Fi Direct".into()));
+
+        // Start RTSP listener BEFORE/CONCURRENTLY with P2P activation so we don't miss sink connect
+        let rtsp_events = events.clone();
+        let rtsp_fut = tokio::spawn(async move { rtsp::accept_and_negotiate(audio, rtsp_events).await });
+
+        let ac_path = match self.nm.connect_p2p(sink_id, pin).await {
+            Ok(p) => p,
+            Err(e) => {
+                rtsp_fut.abort();
+                return Err(e);
+            }
+        };
+        *self.active_conn.lock().await = Some(ac_path);
+
+        let (session, ctrl_rx) = rtsp_fut.await??;
+        Ok((
+            MediaTarget::RtpUdp {
+                peer_ip: session.peer_ip,
+                rtp_port: session.rtp_port,
+                width: session.width,
+                height: session.height,
+                fps: session.fps,
+                audio,
+            },
+            ctrl_rx,
+        ))
+    }
+
+    async fn disconnect(&self) -> Result<()> {
+        if let Some(ac_path) = self.active_conn.lock().await.take() {
+            self.nm.deactivate(&ac_path).await?;
+        }
+        Ok(())
+    }
+}

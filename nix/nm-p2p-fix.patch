@@ -1,0 +1,95 @@
+diff --git a/src/core/devices/wifi/nm-device-wifi-p2p.c b/src/core/devices/wifi/nm-device-wifi-p2p.c
+index 957a2df..3fbda77 100644
+--- a/src/core/devices/wifi/nm-device-wifi-p2p.c
++++ b/src/core/devices/wifi/nm-device-wifi-p2p.c
+@@ -453,15 +453,33 @@ act_stage2_config(NMDevice *device, NMDeviceStateReason *out_failure_reason)
+ 
+     /* TODO: Grab secrets if we don't have them yet! */
+ 
+-    /* TODO: Fix "pbc" being hardcoded here! */
+-    nm_supplicant_interface_p2p_connect(priv->mgmt_iface,
+-                                        nm_wifi_p2p_peer_get_supplicant_path(peer),
+-                                        "pbc",
+-                                        NULL);
++    {
++        const char *con_id     = nm_connection_get_id(connection);
++        const char *wps_method = "pbc";
++        const char *wps_pin    = NULL;
++
++        if (con_id && g_str_has_prefix(con_id, "wfd-prov:")) {
++            nm_supplicant_interface_p2p_prov_disc(priv->mgmt_iface,
++                                                  nm_wifi_p2p_peer_get_supplicant_path(peer),
++                                                  con_id + sizeof("wfd-prov:") - 1);
++            NM_SET_OUT(out_failure_reason, NM_DEVICE_STATE_REASON_NONE);
++            return NM_ACT_STAGE_RETURN_FAILURE;
++        }
++
++        if (con_id && g_str_has_prefix(con_id, "wfd-pin:")) {
++            wps_method = "keypad";
++            wps_pin    = con_id + sizeof("wfd-pin:") - 1;
++        }
++
++        nm_supplicant_interface_p2p_connect(priv->mgmt_iface,
++                                            nm_wifi_p2p_peer_get_supplicant_path(peer),
++                                            wps_method,
++                                            wps_pin);
++    }
+ 
+     /* Set up a timeout on the connect attempt */
+     if (priv->sup_timeout_id == 0) {
+-        priv->sup_timeout_id = g_timeout_add_seconds(45, supplicant_connection_timeout_cb, self);
++        priv->sup_timeout_id = g_timeout_add_seconds(90, supplicant_connection_timeout_cb, self);
+     }
+ 
+     /* We'll get stage3 started when the P2P group has been started */
+diff --git a/src/core/supplicant/nm-supplicant-interface.c b/src/core/supplicant/nm-supplicant-interface.c
+index 4476c70..162bfda 100644
+--- a/src/core/supplicant/nm-supplicant-interface.c
++++ b/src/core/supplicant/nm-supplicant-interface.c
+@@ -2956,6 +2956,23 @@ nm_supplicant_interface_p2p_stop_find(NMSupplicantInterface *self)
+ 
+ /*****************************************************************************/
+ 
++void
++nm_supplicant_interface_p2p_prov_disc(NMSupplicantInterface *self,
++                                      const char            *peer,
++                                      const char            *config_method)
++{
++    g_return_if_fail(NM_IS_SUPPLICANT_INTERFACE(self));
++    g_return_if_fail(peer != NULL);
++    g_return_if_fail(config_method != NULL);
++
++    _dbus_connection_call_simple(self,
++                                 NM_WPAS_DBUS_IFACE_INTERFACE_P2P_DEVICE,
++                                 "ProvisionDiscoveryRequest",
++                                 g_variant_new("(os)", peer, config_method),
++                                 G_VARIANT_TYPE("()"),
++                                 "p2p-prov-disc");
++}
++
+ void
+ nm_supplicant_interface_p2p_connect(NMSupplicantInterface *self,
+                                     const char            *peer,
+@@ -2972,7 +2989,7 @@ nm_supplicant_interface_p2p_connect(NMSupplicantInterface *self,
+     if (wps_pin)
+         g_variant_builder_add(&builder, "{sv}", "pin", g_variant_new_string(wps_pin));
+     g_variant_builder_add(&builder, "{sv}", "peer", g_variant_new_object_path(peer));
+-    g_variant_builder_add(&builder, "{sv}", "join", g_variant_new_boolean(FALSE));
++    g_variant_builder_add(&builder, "{sv}", "join", g_variant_new_boolean(TRUE));
+     g_variant_builder_add(&builder, "{sv}", "persistent", g_variant_new_boolean(FALSE));
+     g_variant_builder_add(&builder, "{sv}", "go_intent", g_variant_new_int32(7));
+ 
+diff --git a/src/core/supplicant/nm-supplicant-interface.h b/src/core/supplicant/nm-supplicant-interface.h
+index e77f5a4..fcf1117 100644
+--- a/src/core/supplicant/nm-supplicant-interface.h
++++ b/src/core/supplicant/nm-supplicant-interface.h
+@@ -173,6 +173,9 @@ gboolean nm_supplicant_interface_get_p2p_assigned_addr(NMSupplicantInterface *se
+ void nm_supplicant_interface_p2p_start_find(NMSupplicantInterface *self, guint timeout);
+ void nm_supplicant_interface_p2p_stop_find(NMSupplicantInterface *self);
+ 
++void nm_supplicant_interface_p2p_prov_disc(NMSupplicantInterface *self,
++                                           const char            *peer,
++                                           const char            *config_method);
+ void nm_supplicant_interface_p2p_connect(NMSupplicantInterface *self,
+                                          const char            *peer,
+                                          const char            *wps_method,

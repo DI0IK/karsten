@@ -1,0 +1,241 @@
+use std::io::{self, IsTerminal, Write};
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+use crate::ipc::{Request, Response, socket_path};
+use crate::types::{CaptureMode, PairingMode};
+
+#[derive(Debug, Parser)]
+#[command(name = "karsten", about = "Wireless display TUI & CLI (Miracast / Wi-Fi Direct)")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ModeArg {
+    Mirror,
+    Extend,
+    Region,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// List discovered wireless displays
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Request a PIN to be shown on the target display
+    RequestPin {
+        /// Display name or MAC address
+        target: String,
+    },
+    /// Connect and cast to a display
+    Connect {
+        /// Display name or MAC address
+        target: String,
+        #[arg(short, long)]
+        pin: Option<String>,
+        /// Force Push-Button Configuration (skip PIN request)
+        #[arg(long, conflicts_with = "pin")]
+        pbc: bool,
+        #[arg(short, long, value_enum, default_value_t = ModeArg::Mirror)]
+        mode: ModeArg,
+        #[arg(long, default_value_t = 1920)]
+        width: u32,
+        #[arg(long, default_value_t = 1080)]
+        height: u32,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        #[arg(short, long)]
+        audio: bool,
+    },
+    /// Disconnect active cast session
+    Disconnect,
+    /// Show current karstend status
+    Status,
+}
+
+pub async fn ensure_daemon() -> Result<UnixStream> {
+    let path = socket_path();
+    if let Ok(stream) = UnixStream::connect(&path).await {
+        return Ok(stream);
+    }
+
+    // Auto-start karstend in the background
+    let exe = std::env::current_exe().unwrap_or_else(|_| "karstend".into());
+    let karstend_bin = exe
+        .parent()
+        .map(|p| p.join("karstend"))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| "karstend".into());
+
+    std::process::Command::new(karstend_bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Failed to auto-start karstend")?;
+
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(stream) = UnixStream::connect(&path).await {
+            return Ok(stream);
+        }
+    }
+
+    bail!("Timed out waiting for karstend socket at {}", path.display())
+}
+
+pub async fn send_request(req: &Request) -> Result<Response> {
+    let mut stream = ensure_daemon().await?;
+    let mut line = serde_json::to_string(req)?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    let n = reader.read_line(&mut resp_line).await?;
+    if n == 0 {
+        bail!("karstend closed IPC connection");
+    }
+    Ok(serde_json::from_str(resp_line.trim())?)
+}
+
+pub async fn run_cli(cli: Cli) -> Result<()> {
+    let Some(cmd) = cli.command else {
+        return crate::tui::run_tui().await;
+    };
+
+    match cmd {
+        Command::List { json } => match send_request(&Request::ListSinks).await? {
+            Response::Sinks { sinks } => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&sinks)?);
+                } else if sinks.is_empty() {
+                    println!("No wireless displays discovered yet.");
+                } else {
+                    for s in sinks {
+                        let go = if s.is_group_owner { " [GO]" } else { "" };
+                        println!(
+                            "{:<26} {:<18} [{}] {}{}",
+                            s.name, s.id, s.pairing_mode, s.protocol, go
+                        );
+                    }
+                }
+            }
+            Response::Error { message } => bail!("{message}"),
+            other => bail!("Unexpected response: {other:?}"),
+        },
+        Command::RequestPin { target } => {
+            match send_request(&Request::RequestPin { sink_id: target }).await? {
+                Response::Ok => println!("PIN request sent."),
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("Unexpected response: {other:?}"),
+            }
+        }
+        Command::Connect {
+            target,
+            pin,
+            pbc,
+            mode,
+            width,
+            height,
+            fps,
+            audio,
+        } => {
+            let resolved_pin = resolve_connect_pin(&target, pin, pbc).await?;
+            let cap_mode = match mode {
+                ModeArg::Mirror => CaptureMode::Mirror,
+                ModeArg::Extend => CaptureMode::Extend { width, height, fps },
+                ModeArg::Region => CaptureMode::Region,
+            };
+            match send_request(&Request::Connect {
+                sink_id: target,
+                pin: resolved_pin,
+                mode: cap_mode,
+                audio,
+            })
+            .await?
+            {
+                Response::Ok => println!("Streaming started."),
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("Unexpected response: {other:?}"),
+            }
+        }
+        Command::Disconnect => match send_request(&Request::Disconnect).await? {
+            Response::Ok => println!("Disconnected."),
+            Response::Error { message } => bail!("{message}"),
+            other => bail!("Unexpected response: {other:?}"),
+        },
+        Command::Status => match send_request(&Request::Status).await? {
+            Response::Status { state } => println!("{state}"),
+            Response::Error { message } => bail!("{message}"),
+            other => bail!("Unexpected response: {other:?}"),
+        },
+    }
+    Ok(())
+}
+
+/// Auto-detect whether a PIN is needed when neither `--pin` nor `--pbc` was given.
+async fn resolve_connect_pin(
+    target: &str,
+    pin: Option<String>,
+    pbc: bool,
+) -> Result<Option<String>> {
+    if pbc || pin.is_some() {
+        return Ok(pin);
+    }
+
+    let pairing_mode = match send_request(&Request::ListSinks).await {
+        Ok(Response::Sinks { sinks }) => sinks
+            .into_iter()
+            .find(|s| {
+                s.id.eq_ignore_ascii_case(target.trim())
+                    || s.name.eq_ignore_ascii_case(target.trim())
+            })
+            .map(|s| s.pairing_mode)
+            .unwrap_or(PairingMode::Unknown),
+        _ => PairingMode::Unknown,
+    };
+
+    if pairing_mode == PairingMode::PbcOnly {
+        return Ok(None);
+    }
+
+    if !io::stdin().is_terminal() {
+        return Ok(None);
+    }
+
+    // Trigger ProvisionDiscovery (wfd-prov:keypad) so the PIN appears on the display
+    let _ = send_request(&Request::RequestPin {
+        sink_id: target.to_string(),
+    })
+    .await;
+
+    let prompt = match pairing_mode {
+        PairingMode::PinRequired => "PIN requested on display. Enter PIN: ",
+        _ => "PIN requested on display. Enter PIN (leave blank for Push-Button): ",
+    };
+    print!("{prompt}");
+    io::stdout().flush()?;
+
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        if pairing_mode == PairingMode::PinRequired {
+            bail!("This display requires a PIN.");
+        }
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_string()))
+    }
+}
