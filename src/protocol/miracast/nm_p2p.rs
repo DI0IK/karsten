@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+use zbus::proxy::{Builder as ProxyBuilder, CacheProperties};
 use zbus::zvariant::{OwnedObjectPath, Value};
 use zbus::{Connection, Proxy};
 
@@ -96,19 +97,34 @@ impl NmP2pClient {
         Ok(peers)
     }
 
+    async fn uncached_proxy<'a>(
+        &'a self,
+        path: &'a str,
+        iface: &'a str,
+    ) -> Result<Proxy<'a>> {
+        Ok(ProxyBuilder::<Proxy<'_>>::new(&self.conn)
+            .destination(WPA_SERVICE)?
+            .path(path)?
+            .interface(iface)?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await?)
+    }
+
     /// Best-effort lookup of WPS ConfigMethod bitmask from wpa_supplicant D-Bus.
     /// Returns an empty map if wpa_supplicant D-Bus policy denies unprivileged access.
     async fn query_wps_config_methods(&self) -> HashMap<String, u16> {
         let mut out = HashMap::new();
-        let Ok(wpa) = Proxy::new(&self.conn, WPA_SERVICE, WPA_PATH, WPA_IFACE).await else {
+        let Ok(wpa) = self.uncached_proxy(WPA_PATH, WPA_IFACE).await else {
             return out;
         };
         let Ok(ifaces) = wpa.get_property::<Vec<OwnedObjectPath>>("Interfaces").await else {
             return out;
         };
         for iface_path in ifaces {
-            let Ok(p2p) =
-                Proxy::new(&self.conn, WPA_SERVICE, iface_path.as_str(), WPA_P2P_IFACE).await
+            let Ok(p2p) = self
+                .uncached_proxy(iface_path.as_str(), WPA_P2P_IFACE)
+                .await
             else {
                 continue;
             };
@@ -116,8 +132,9 @@ impl NmP2pClient {
                 continue;
             };
             for peer_path in peers {
-                let Ok(peer) =
-                    Proxy::new(&self.conn, WPA_SERVICE, peer_path.as_str(), WPA_PEER_IFACE).await
+                let Ok(peer) = self
+                    .uncached_proxy(peer_path.as_str(), WPA_PEER_IFACE)
+                    .await
                 else {
                     continue;
                 };
@@ -199,12 +216,16 @@ impl NmP2pClient {
 
     fn build_connection<'a>(
         con_id: &'a str,
+        user_perm: Option<&'a str>,
     ) -> HashMap<&'a str, HashMap<&'a str, Value<'a>>> {
         let mut conn_map: HashMap<&str, HashMap<&str, Value<'_>>> = HashMap::new();
 
         let mut connection = HashMap::new();
         connection.insert("id", Value::from(con_id));
         connection.insert("type", Value::from("wifi-p2p"));
+        if let Some(perm) = user_perm {
+            connection.insert("permissions", Value::from(vec![perm]));
+        }
         conn_map.insert("connection", connection);
 
         let mut wifi_p2p = HashMap::new();
@@ -222,12 +243,21 @@ impl NmP2pClient {
         conn_map
     }
 
+    fn current_user_perm() -> Option<String> {
+        std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .ok()
+            .filter(|u| !u.is_empty())
+            .map(|u| format!("user:{u}"))
+    }
+
     pub async fn request_pin(&self, sink_id: &str) -> Result<()> {
         let dev_path = self.find_p2p_device().await?;
         let peer = self.find_peer_by_id(sink_id).await?;
         let nm = Proxy::new(&self.conn, NM_SERVICE, NM_PATH, NM_IFACE).await?;
 
-        let con = Self::build_connection("wfd-prov:keypad");
+        let perm = Self::current_user_perm();
+        let con = Self::build_connection("wfd-prov:keypad", perm.as_deref());
         let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
         opts.insert("persist", Value::from("volatile"));
         opts.insert("bind-activation", Value::from("dbus-client"));
@@ -240,7 +270,12 @@ impl NmP2pClient {
             )
             .await;
         if let Err(e) = res {
-            debug!("wfd-prov:keypad returned (expected): {e}");
+            let msg = e.to_string();
+            if msg.contains("PermissionDenied") {
+                warn!("NM denied AddAndActivateConnection2 for wfd-prov:keypad: {msg}");
+            } else {
+                debug!("wfd-prov:keypad returned (expected): {msg}");
+            }
         }
         Ok(())
     }
@@ -257,7 +292,8 @@ impl NmP2pClient {
         };
 
         info!("Activating NM P2P connection '{con_id}' to {} ({})", peer.info.name, peer.info.id);
-        let con = Self::build_connection(&con_id);
+        let perm = Self::current_user_perm();
+        let con = Self::build_connection(&con_id, perm.as_deref());
         let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
         opts.insert("persist", Value::from("volatile"));
         opts.insert("bind-activation", Value::from("dbus-client"));

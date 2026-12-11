@@ -8,7 +8,7 @@ pub fn socket_path() -> PathBuf {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
-    runtime.join("castd.sock")
+    runtime.join("karstend.sock")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
