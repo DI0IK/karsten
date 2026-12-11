@@ -3,8 +3,14 @@ use ashpd::desktop::PersistMode;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
 use std::os::fd::OwnedFd;
 
+pub struct PortalStream {
+    pub fd: OwnedFd,
+    pub node_id: u32,
+    pub keep_alive: Box<dyn FnOnce() + Send>,
+}
+
 /// Open a PipeWire ScreenCast stream via xdg-desktop-portal (works across Hyprland, GNOME, KDE, Sway, etc.).
-pub async fn open_portal_screencast(allow_windows: bool) -> Result<(OwnedFd, u32)> {
+pub async fn open_portal_screencast(allow_windows: bool) -> Result<PortalStream> {
     let proxy = Screencast::new()
         .await
         .context("Failed to connect to org.freedesktop.portal.ScreenCast")?;
@@ -49,7 +55,17 @@ pub async fn open_portal_screencast(allow_windows: bool) -> Result<(OwnedFd, u32
         .await
         .context("Failed to open PipeWire remote FD")?;
 
-    Ok((fd, node_id))
+    // Keep the portal session & proxy alive until CaptureSession is dropped
+    let keep_alive = Box::new(move || {
+        drop(session);
+        drop(proxy);
+    });
+
+    Ok(PortalStream {
+        fd,
+        node_id,
+        keep_alive,
+    })
 }
 
 pub struct GenericPortalBackend;
@@ -71,8 +87,13 @@ impl super::CompositorBackend for GenericPortalBackend {
     async fn start_capture(&self, mode: &crate::types::CaptureMode) -> Result<super::CaptureSession> {
         match mode {
             crate::types::CaptureMode::Mirror => {
-                let (fd, node_id) = open_portal_screencast(true).await?;
-                Ok(super::CaptureSession::new(fd, node_id, None, None))
+                let ps = open_portal_screencast(true).await?;
+                Ok(super::CaptureSession::new(
+                    ps.fd,
+                    ps.node_id,
+                    None,
+                    Some(ps.keep_alive),
+                ))
             }
             crate::types::CaptureMode::Extend { .. } => {
                 bail!("Extend mode is not implemented for generic xdg-desktop-portal (supported on Hyprland)")

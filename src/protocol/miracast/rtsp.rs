@@ -185,7 +185,11 @@ async fn write_all(stream: &mut tokio::net::tcp::OwnedWriteHalf, msg: &str) -> R
 pub async fn accept_and_negotiate(
     audio: bool,
     events: mpsc::UnboundedSender<BackendEvent>,
-) -> Result<(NegotiatedWfdSession, mpsc::UnboundedReceiver<MediaControl>)> {
+) -> Result<(
+    NegotiatedWfdSession,
+    mpsc::UnboundedReceiver<MediaControl>,
+    tokio::sync::oneshot::Sender<()>,
+)> {
     let listener = TcpListener::bind("0.0.0.0:7236")
         .await
         .context("Failed to bind RTSP server on 0.0.0.0:7236")?;
@@ -342,8 +346,9 @@ pub async fn accept_and_negotiate(
     }
 
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+    let (teardown_tx, mut teardown_rx) = tokio::sync::oneshot::channel::<()>();
 
-    // Spawn M6/M7 + keepalive + IDR request loop
+    // Spawn M6/M7 + keepalive + IDR request + TEARDOWN loop
     tokio::spawn(async move {
         let session_id = "karstend-wfd-1";
         let mut keepalive_interval = tokio::time::interval(Duration::from_secs(25));
@@ -351,6 +356,21 @@ pub async fn accept_and_negotiate(
 
         loop {
             tokio::select! {
+                _ = &mut teardown_rx => {
+                    let cseq = next_cseq;
+                    let td = format_request(
+                        "SET_PARAMETER",
+                        "rtsp://localhost/wfd1.0",
+                        cseq,
+                        &[("Session", session_id)],
+                        "wfd_trigger_method: TEARDOWN\r\n",
+                    );
+                    let _ = write_all(&mut write_half, &td).await;
+                    // Give the sink a brief moment to process TEARDOWN before dropping Wi-Fi
+                    let _ = tokio::time::timeout(Duration::from_millis(300), read_rtsp_message(&mut reader)).await;
+                    let _ = ctrl_tx.send(MediaControl::Stop);
+                    break;
+                }
                 _ = keepalive_interval.tick() => {
                     let cseq = next_cseq;
                     next_cseq += 1;
@@ -441,6 +461,7 @@ pub async fn accept_and_negotiate(
             fps: 30,
         },
         ctrl_rx,
+        teardown_tx,
     ))
 }
 

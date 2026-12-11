@@ -17,6 +17,7 @@ pub struct MiracastBackend {
     nm: Arc<NmP2pClient>,
     active_conn: Mutex<Option<OwnedObjectPath>>,
     stop_watch: Mutex<Option<oneshot::Sender<()>>>,
+    teardown_tx: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 impl MiracastBackend {
@@ -25,6 +26,7 @@ impl MiracastBackend {
             nm: Arc::new(NmP2pClient::new().await?),
             active_conn: Mutex::new(None),
             stop_watch: Mutex::new(None),
+            teardown_tx: Mutex::new(None),
         })
     }
 }
@@ -81,6 +83,10 @@ impl SinkBackend for MiracastBackend {
         audio: bool,
         events: mpsc::UnboundedSender<BackendEvent>,
     ) -> Result<(MediaTarget, mpsc::UnboundedReceiver<MediaControl>)> {
+        // Stop the 20s StartFind refresh timer without calling NM StopFind (matching GND).
+        if let Some(tx) = self.stop_watch.lock().await.take() {
+            let _ = tx.send(());
+        }
         let _ = events.send(BackendEvent::StageUpdate("Connecting Wi-Fi Direct".into()));
 
         // Start RTSP listener BEFORE/CONCURRENTLY with P2P activation so we don't miss sink connect
@@ -96,7 +102,8 @@ impl SinkBackend for MiracastBackend {
         };
         *self.active_conn.lock().await = Some(ac_path);
 
-        let (session, ctrl_rx) = rtsp_fut.await??;
+        let (session, ctrl_rx, teardown_tx) = rtsp_fut.await??;
+        *self.teardown_tx.lock().await = Some(teardown_tx);
         Ok((
             MediaTarget::RtpUdp {
                 peer_ip: session.peer_ip,
@@ -111,6 +118,10 @@ impl SinkBackend for MiracastBackend {
     }
 
     async fn disconnect(&self) -> Result<()> {
+        if let Some(tx) = self.teardown_tx.lock().await.take() {
+            let _ = tx.send(());
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        }
         if let Some(ac_path) = self.active_conn.lock().await.take() {
             self.nm.deactivate(&ac_path).await?;
         }

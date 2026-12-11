@@ -65,8 +65,7 @@ impl NmP2pClient {
         let dev_path = self.find_p2p_device().await?;
         let p2p = Proxy::new(&self.conn, NM_SERVICE, dev_path.as_str(), NM_P2P_IFACE).await?;
 
-        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
-        opts.insert("timeout", Value::from(300i32));
+        let opts: HashMap<&str, Value<'_>> = HashMap::new();
         let _: () = p2p
             .call("StartFind", &(opts,))
             .await
@@ -234,10 +233,13 @@ impl NmP2pClient {
 
         let mut ipv4 = HashMap::new();
         ipv4.insert("method", Value::from("auto"));
+        ipv4.insert("never-default", Value::from(true));
         conn_map.insert("ipv4", ipv4);
 
         let mut ipv6 = HashMap::new();
         ipv6.insert("method", Value::from("auto"));
+        ipv6.insert("never-default", Value::from(true));
+        ipv6.insert("may-fail", Value::from(true));
         conn_map.insert("ipv6", ipv6);
 
         conn_map
@@ -277,6 +279,7 @@ impl NmP2pClient {
                 debug!("wfd-prov:keypad returned (expected): {msg}");
             }
         }
+        // NM stops P2P discovery when activating wfd-prov:keypad; let connect_p2p run cleanly.
         Ok(())
     }
 
@@ -343,17 +346,23 @@ impl NmP2pClient {
         Ok(())
     }
 
-    /// Background watcher polling `Peers` changes and forwarding updates.
+    /// Background watcher polling `Peers` changes and refreshing StartFind every 20s
+    /// (matching GNOME Network Displays' `device_restart_find_timeout`).
     pub async fn watch_peers(
         &self,
         tx: mpsc::UnboundedSender<Vec<SinkInfo>>,
         mut stop_rx: tokio::sync::oneshot::Receiver<()>,
     ) {
         let mut last: Vec<SinkInfo> = Vec::new();
+        let mut ticks: u32 = 0;
         loop {
             tokio::select! {
                 _ = &mut stop_rx => break,
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                    ticks = ticks.wrapping_add(1);
+                    if ticks % 10 == 0 {
+                        let _ = self.start_find().await;
+                    }
                     if let Ok(peers) = self.list_peers().await {
                         let infos: Vec<SinkInfo> = peers.into_iter().map(|p| p.info).collect();
                         if infos != last {

@@ -26,8 +26,8 @@ impl CompositorBackend for HyprlandBackend {
     async fn start_capture(&self, mode: &CaptureMode) -> Result<CaptureSession> {
         match mode {
             CaptureMode::Mirror => {
-                let (fd, node_id) = portal::open_portal_screencast(true).await?;
-                Ok(CaptureSession::new(fd, node_id, None, None))
+                let ps = portal::open_portal_screencast(true).await?;
+                Ok(CaptureSession::new(ps.fd, ps.node_id, None, Some(ps.keep_alive)))
             }
             CaptureMode::Extend { width, height, fps } => {
                 info!("Creating Hyprland headless output {HEADLESS_OUTPUT_NAME} ({width}x{height}@{fps})");
@@ -50,7 +50,7 @@ impl CompositorBackend for HyprlandBackend {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
                 let res = portal::open_portal_screencast(false).await;
-                let (fd, node_id) = match res {
+                let ps = match res {
                     Ok(v) => v,
                     Err(e) => {
                         let _ = Command::new("hyprctl")
@@ -61,13 +61,15 @@ impl CompositorBackend for HyprlandBackend {
                     }
                 };
 
-                let cleanup = Box::new(|| {
+                let keep_alive = ps.keep_alive;
+                let cleanup = Box::new(move || {
+                    keep_alive();
                     let _ = std::process::Command::new("hyprctl")
                         .args(["output", "remove", HEADLESS_OUTPUT_NAME])
                         .status();
                 });
 
-                Ok(CaptureSession::new(fd, node_id, None, Some(cleanup)))
+                Ok(CaptureSession::new(ps.fd, ps.node_id, None, Some(cleanup)))
             }
             CaptureMode::Region => {
                 let out = Command::new("slurp")
@@ -94,8 +96,13 @@ impl CompositorBackend for HyprlandBackend {
                     height: parts[3].max(16),
                 };
 
-                let (fd, node_id) = portal::open_portal_screencast(false).await?;
-                Ok(CaptureSession::new(fd, node_id, Some(crop), None))
+                let ps = portal::open_portal_screencast(false).await?;
+                Ok(CaptureSession::new(
+                    ps.fd,
+                    ps.node_id,
+                    Some(crop),
+                    Some(ps.keep_alive),
+                ))
             }
         }
     }

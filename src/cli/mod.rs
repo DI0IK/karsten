@@ -214,15 +214,9 @@ async fn resolve_connect_pin(
         return Ok(None);
     }
 
-    // Trigger ProvisionDiscovery (wfd-prov:keypad) so the PIN appears on the display
-    let _ = send_request(&Request::RequestPin {
-        sink_id: target.to_string(),
-    })
-    .await;
-
     let prompt = match pairing_mode {
-        PairingMode::PinRequired => "PIN requested on display. Enter PIN: ",
-        _ => "PIN requested on display. Enter PIN (leave blank for Push-Button): ",
+        PairingMode::PinRequired => "Enter PIN shown on display: ",
+        _ => "Enter PIN (leave blank for Push-Button): ",
     };
     print!("{prompt}");
     io::stdout().flush()?;

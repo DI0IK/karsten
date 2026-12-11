@@ -265,19 +265,6 @@ async fn event_loop(
                                     }
                                 });
                             } else {
-                                let sink_id = sink.id.clone();
-                                app.notice = Some(format!(
-                                    "Sent PIN discovery request to {}",
-                                    sink.name
-                                ));
-                                let tx = notice_tx.clone();
-                                tokio::spawn(async move {
-                                    if let Ok(Response::Error { message }) =
-                                        send_request(&Request::RequestPin { sink_id }).await
-                                    {
-                                        let _ = tx.send(format!("PIN request error: {message}"));
-                                    }
-                                });
                                 app.pin_modal = Some(PinModal {
                                     sink,
                                     input: String::new(),
@@ -360,10 +347,13 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
         f.render_widget(Clear, area);
         let hint = match modal.sink.pairing_mode {
             PairingMode::PinRequired => {
-                format!("PIN requested on {}.\nEnter PIN shown on display:", modal.sink.name)
+                format!(
+                    "Enter PIN for {} (press [r] first if not shown):",
+                    modal.sink.name
+                )
             }
             PairingMode::PinOrPbc | PairingMode::Unknown => format!(
-                "PIN requested on {}.\nEnter PIN (or leave blank for Push-Button):",
+                "Enter PIN for {} (leave blank for Push-Button):",
                 modal.sink.name
             ),
             PairingMode::PbcOnly => format!("Press Enter to connect to {}:", modal.sink.name),

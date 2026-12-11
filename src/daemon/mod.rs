@@ -161,9 +161,6 @@ impl Daemon {
 
         let backend = Arc::clone(&self.backends[backend_idx]);
 
-        // Acquire screen capture first (so user picks monitor/region before P2P handshake)
-        let capture = self.compositor.start_capture(&mode).await?;
-
         self.set_state(CastState::ConnectingP2p {
             sink_name: sink.name.clone(),
         })
@@ -191,10 +188,28 @@ impl Daemon {
             }
         });
 
-        let (target, ctrl_rx) = match backend
-            .connect(&sink.id, pin.as_deref(), audio, ev_tx)
-            .await
-        {
+        // Start P2P handshake immediately alongside screen capture selection so the PIN
+        // doesn't expire while the user picks a monitor/region.
+        let (capture_res, connect_res) = tokio::join!(
+            self.compositor.start_capture(&mode),
+            backend.connect(&sink.id, pin.as_deref(), audio, ev_tx),
+        );
+
+        let capture = match capture_res {
+            Ok(c) => c,
+            Err(e) => {
+                if connect_res.is_ok() {
+                    let _ = backend.disconnect().await;
+                }
+                self.set_state(CastState::Error {
+                    message: e.to_string(),
+                })
+                .await;
+                return Err(e);
+            }
+        };
+
+        let (target, ctrl_rx) = match connect_res {
             Ok(v) => v,
             Err(e) => {
                 capture.cleanup();

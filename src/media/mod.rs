@@ -1,33 +1,42 @@
-use std::os::fd::AsRawFd;
+pub mod encoder;
+pub mod ts_rtp;
 
-use anyhow::{Context, Result, anyhow};
-use gstreamer as gst;
-use gstreamer::prelude::*;
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+
+use anyhow::{Context, Result};
+use nix_dup_fd::dup_owned_fd;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::capture::CaptureSession;
+use crate::capture::pw_capture::PipeWireCapture;
 use crate::protocol::{MediaControl, MediaTarget};
 
 pub struct ActivePipeline {
-    pipeline: gst::Pipeline,
     pub encoder_name: String,
+    force_idr: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    encode_thread: Option<JoinHandle<()>>,
+    pw_capture: Option<PipeWireCapture>,
     _capture: CaptureSession,
 }
 
 impl ActivePipeline {
     pub fn force_keyframe(&self) {
-        if let Some(enc) = self.pipeline.by_name("wfd-encoder") {
-            let s = gst::Structure::builder("GstForceKeyUnit")
-                .field("all-headers", true)
-                .build();
-            let ev = gst::event::CustomUpstream::new(s);
-            let _ = enc.send_event(ev);
-        }
+        self.force_idr.store(true, Ordering::Release);
     }
 
-    pub fn stop(self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.encode_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(pw) = self.pw_capture.take() {
+            pw.stop();
+        }
         self._capture.cleanup();
     }
 }
@@ -37,99 +46,61 @@ pub fn start_pipeline(
     target: MediaTarget,
     mut ctrl_rx: mpsc::UnboundedReceiver<MediaControl>,
 ) -> Result<ActivePipeline> {
-    gst::init().context("Failed to initialize GStreamer")?;
-
     let MediaTarget::RtpUdp {
         peer_ip,
         rtp_port,
         width,
         height,
         fps,
-        audio,
+        audio: _,
     } = target;
 
-    let fd = capture.pipewire_fd.as_raw_fd();
-    let node_id = capture.node_id;
+    let pw_fd: OwnedFd = dup_owned_fd(&capture.pipewire_fd)?;
+    let pw_capture = PipeWireCapture::start(pw_fd, capture.node_id)
+        .context("Failed to start PipeWire capture")?;
+    let latest_frame = Arc::clone(&pw_capture.latest_frame);
+    let crop = capture.crop;
 
-    let crop_stage = if let Some(c) = capture.crop {
-        // Use videocrop top/left with videoconvert/videoscale downstream;
-        // exact bottom/right crop depends on source resolution, so we crop by
-        // setting left/top and letting capsfilter/videoscale handle size.
-        format!(
-            " ! videocrop left={} top={}",
-            c.x, c.y
-        )
-    } else {
-        String::new()
-    };
+    let force_idr = Arc::new(AtomicBool::new(true));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (enc_name_tx, enc_name_rx) = std::sync::mpsc::channel();
 
-    let (encoder_desc, encoder_name) = if gst::ElementFactory::find("vah264enc").is_some() {
-        (
-            "vah264enc name=wfd-encoder qos=true key-int-max=30 num-slices=1 cabac=false dct8x8=false aud=true ref-frames=1 b-frames=0 rate-control=cbr bitrate=4096 target-usage=7",
-            "vah264enc",
-        )
-    } else {
-        (
-            "x264enc name=wfd-encoder qos=true pass=cbr tune=zerolatency speed-preset=ultrafast threads=4 sliced-threads=true key-int-max=30 bitrate=4096 bframes=0 cabac=false dct8x8=false insert-vui=true",
-            "x264enc",
-        )
-    };
+    let force_idr_enc = Arc::clone(&force_idr);
+    let stop_enc = Arc::clone(&stop);
+    let encode_thread = std::thread::Builder::new()
+        .name("karsten-enc".into())
+        .spawn(move || {
+            encoder::run_encode_loop(
+                latest_frame,
+                crop,
+                peer_ip.to_string(),
+                rtp_port,
+                width,
+                height,
+                fps,
+                force_idr_enc,
+                stop_enc,
+                enc_name_tx,
+            );
+        })
+        .context("Failed to spawn encoder thread")?;
 
-    let audio_branch = if audio {
-        if gst::ElementFactory::find("fdkaacenc").is_some() {
-            " pulsesrc ! audioconvert ! audioresample ! audio/x-raw,channels=2,rate=48000 ! fdkaacenc bitrate=128000 ! aacparse ! queue max-size-time=200000000 ! mux."
-        } else {
-            " pulsesrc ! audioconvert ! audioresample ! audio/x-raw,channels=2,rate=48000 ! avenc_aac bitrate=128000 ! aacparse ! queue max-size-time=200000000 ! mux."
-        }
-    } else {
-        ""
-    };
+    let encoder_name = enc_name_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or_else(|_| "ffmpeg".into());
 
-    let launch_str = format!(
-        "pipewiresrc fd={fd} path={node_id} do-timestamp=true keepalive-time=1000 ! \
-         queue max-size-buffers=1 leaky=downstream{crop_stage} ! \
-         videoconvert ! videoscale ! \
-         video/x-raw,width={width},height={height},framerate={fps}/1,format=NV12 ! \
-         {encoder_desc} ! \
-         h264parse config-interval=-1 ! \
-         video/x-h264,stream-format=byte-stream,profile=constrained-baseline ! \
-         mpegtsmux name=mux ! \
-         rtpmp2tpay pt=33 ! \
-         udpsink host={peer_ip} port={rtp_port} sync=false async=false\
-         {audio_branch}"
-    );
-
-    info!("Starting GStreamer pipeline ({encoder_name}): {launch_str}");
-    let elem = gst::parse::launch(&launch_str).context("Failed to build GStreamer pipeline")?;
-    let pipeline = elem
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| anyhow!("Expected GstPipeline"))?;
-
-    // Lower latency floor when audio is off, 200ms when audio is enabled for A/V sync
-    let latency_ms = if audio { 200 } else { 50 };
-    pipeline.set_latency(gst::ClockTime::from_mseconds(latency_ms));
-
-    pipeline
-        .set_state(gst::State::Playing)
-        .context("Failed to set GStreamer pipeline to Playing")?;
-
-    let weak_pipe = pipeline.downgrade();
+    let force_idr_ctrl = Arc::clone(&force_idr);
+    let stop_ctrl = Arc::clone(&stop);
     tokio::spawn(async move {
         while let Some(cmd) = ctrl_rx.recv().await {
-            let Some(p) = weak_pipe.upgrade() else { break };
             match cmd {
                 MediaControl::ForceKeyframe => {
-                    if let Some(enc) = p.by_name("wfd-encoder") {
-                        debug!("Sending GstForceKeyUnit upstream");
-                        let s = gst::Structure::builder("GstForceKeyUnit")
-                            .field("all-headers", true)
-                            .build();
-                        let _ = enc.send_event(gst::event::CustomUpstream::new(s));
-                    }
+                    debug!("Flagging IDR keyframe for encoder");
+                    force_idr_ctrl.store(true, Ordering::Release);
                 }
                 MediaControl::Stop => {
                     warn!("Received stop from RTSP control loop");
-                    let _ = p.set_state(gst::State::Null);
+                    stop_ctrl.store(true, Ordering::Release);
                     break;
                 }
             }
@@ -137,8 +108,20 @@ pub fn start_pipeline(
     });
 
     Ok(ActivePipeline {
-        pipeline,
-        encoder_name: encoder_name.to_string(),
+        encoder_name,
+        force_idr,
+        stop,
+        encode_thread: Some(encode_thread),
+        pw_capture: Some(pw_capture),
         _capture: capture,
     })
+}
+
+mod nix_dup_fd {
+    use std::os::fd::{AsFd, OwnedFd};
+    use anyhow::Result;
+
+    pub fn dup_owned_fd(fd: &OwnedFd) -> Result<OwnedFd> {
+        Ok(fd.as_fd().try_clone_to_owned()?)
+    }
 }

@@ -22,15 +22,6 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          gstPlugins = with pkgs.gst_all_1; [
-            gstreamer
-            gst-plugins-base
-            gst-plugins-good
-            gst-plugins-bad
-            gst-plugins-ugly
-            pkgs.pipewire
-          ];
-          gstPluginPath = pkgs.lib.makeSearchPath "lib/gstreamer-1.0" gstPlugins;
         in
         {
           karsten = pkgs.rustPlatform.buildRustPackage {
@@ -42,19 +33,18 @@
             nativeBuildInputs = with pkgs; [
               pkg-config
               makeWrapper
+              rustPlatform.bindgenHook
             ];
 
             buildInputs = with pkgs; [
-              glib
-              gst_all_1.gstreamer
-              gst_all_1.gst-plugins-base
+              ffmpeg_7
               pipewire
+              libva
             ];
 
             postInstall = ''
               for bin in karsten karstend; do
                 wrapProgram "$out/bin/$bin" \
-                  --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${gstPluginPath}" \
                   --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.slurp pkgs.hyprland ]}"
               done
             '';
@@ -68,14 +58,6 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          gstPlugins = with pkgs.gst_all_1; [
-            gstreamer
-            gst-plugins-base
-            gst-plugins-good
-            gst-plugins-bad
-            gst-plugins-ugly
-            pkgs.pipewire
-          ];
         in
         {
           default = pkgs.mkShell {
@@ -86,15 +68,14 @@
               clippy
               rustfmt
               pkg-config
+              rustPlatform.bindgenHook
             ];
             buildInputs = with pkgs; [
-              glib
-              gst_all_1.gstreamer
-              gst_all_1.gst-plugins-base
+              ffmpeg_7
               pipewire
+              libva
               slurp
             ];
-            GST_PLUGIN_SYSTEM_PATH_1_0 = pkgs.lib.makeSearchPath "lib/gstreamer-1.0" gstPlugins;
           };
         }
       );

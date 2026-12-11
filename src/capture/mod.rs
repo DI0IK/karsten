@@ -1,5 +1,6 @@
 pub mod hyprland;
 pub mod portal;
+pub mod pw_capture;
 
 use std::os::fd::OwnedFd;
 
