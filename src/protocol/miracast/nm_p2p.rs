@@ -110,9 +110,9 @@ impl NmP2pClient {
             .await?)
     }
 
-    /// Best-effort lookup of WPS ConfigMethod bitmask from wpa_supplicant D-Bus.
+    /// Best-effort lookup of WPS `config_method` and `groupcapability` from wpa_supplicant D-Bus.
     /// Returns an empty map if wpa_supplicant D-Bus policy denies unprivileged access.
-    async fn query_wps_config_methods(&self) -> HashMap<String, u16> {
+    async fn query_wps_config_methods(&self) -> HashMap<String, (u16, u8)> {
         let mut out = HashMap::new();
         let Ok(wpa) = self.uncached_proxy(WPA_PATH, WPA_IFACE).await else {
             return out;
@@ -139,14 +139,15 @@ impl NmP2pClient {
                 };
                 if let (Ok(addr), Ok(cm)) = (
                     peer.get_property::<Vec<u8>>("DeviceAddress").await,
-                    peer.get_property::<u16>("ConfigMethod").await,
+                    peer.get_property::<u16>("config_method").await,
                 ) {
+                    let group_cap = peer.get_property::<u8>("groupcapability").await.unwrap_or(0);
                     if addr.len() == 6 {
                         let mac = format!(
                             "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
                             addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]
                         );
-                        out.insert(mac, cm);
+                        out.insert(mac, (cm, group_cap));
                     }
                 }
             }
@@ -172,7 +173,7 @@ impl NmP2pClient {
     async fn read_peer(
         &self,
         path: &OwnedObjectPath,
-        wps_methods: &HashMap<String, u16>,
+        wps_methods: &HashMap<String, (u16, u8)>,
     ) -> Result<NmPeer> {
         let proxy = Proxy::new(&self.conn, NM_SERVICE, path.as_str(), NM_PEER_IFACE).await?;
         let name: String = proxy.get_property("Name").await.unwrap_or_default();
@@ -189,7 +190,9 @@ impl NmP2pClient {
         }
 
         let id = hw.to_uppercase();
-        let pairing_mode = Self::pairing_mode_from_wps(wps_methods.get(&id).copied());
+        let wpa_info = wps_methods.get(&id).copied();
+        let pairing_mode = Self::pairing_mode_from_wps(wpa_info.map(|(cm, _)| cm));
+        let is_group_owner = ((flags & 0x01) != 0) || wpa_info.is_some_and(|(_, gc)| (gc & 0x01) != 0);
         let display_name = if name.is_empty() { hw.clone() } else { name };
         Ok(NmPeer {
             path: path.clone(),
@@ -198,7 +201,7 @@ impl NmP2pClient {
                 name: display_name,
                 protocol: SinkProtocol::MiracastP2p,
                 pairing_mode,
-                is_group_owner: (flags & 0x01) != 0,
+                is_group_owner,
                 strength,
             },
         })
@@ -289,9 +292,14 @@ impl NmP2pClient {
         let peer = self.find_peer_by_id(sink_id).await?;
         let nm = Proxy::new(&self.conn, NM_SERVICE, NM_PATH, NM_IFACE).await?;
 
+        let join_prefix = if peer.info.is_group_owner {
+            "wfd-join:"
+        } else {
+            "wfd-neg:"
+        };
         let con_id = match pin.map(str::trim).filter(|p| !p.is_empty()) {
-            Some(p) => format!("wfd-pin:{p}"),
-            None => "wfd-pbc".to_string(),
+            Some(p) => format!("{join_prefix}wfd-pin:{p}"),
+            None => format!("{join_prefix}wfd-pbc"),
         };
 
         info!("Activating NM P2P connection '{con_id}' to {} ({})", peer.info.name, peer.info.id);

@@ -2,7 +2,7 @@ diff --git a/src/core/devices/wifi/nm-device-wifi-p2p.c b/src/core/devices/wifi/
 index 957a2df..3fbda77 100644
 --- a/src/core/devices/wifi/nm-device-wifi-p2p.c
 +++ b/src/core/devices/wifi/nm-device-wifi-p2p.c
-@@ -453,15 +453,33 @@ act_stage2_config(NMDevice *device, NMDeviceStateReason *out_failure_reason)
+@@ -453,15 +453,44 @@ act_stage2_config(NMDevice *device, NMDeviceStateReason *out_failure_reason)
  
      /* TODO: Grab secrets if we don't have them yet! */
  
@@ -15,6 +15,7 @@ index 957a2df..3fbda77 100644
 +        const char *con_id     = nm_connection_get_id(connection);
 +        const char *wps_method = "pbc";
 +        const char *wps_pin    = NULL;
++        gboolean    join       = TRUE;
 +
 +        if (con_id && g_str_has_prefix(con_id, "wfd-prov:")) {
 +            nm_supplicant_interface_p2p_prov_disc(priv->mgmt_iface,
@@ -24,9 +25,19 @@ index 957a2df..3fbda77 100644
 +            return NM_ACT_STAGE_RETURN_FAILURE;
 +        }
 +
++        if (con_id && g_str_has_prefix(con_id, "wfd-neg:")) {
++            join    = FALSE;
++            con_id += sizeof("wfd-neg:") - 1;
++        } else if (con_id && g_str_has_prefix(con_id, "wfd-join:")) {
++            join    = TRUE;
++            con_id += sizeof("wfd-join:") - 1;
++        }
++
 +        if (con_id && g_str_has_prefix(con_id, "wfd-pin:")) {
-+            wps_method = "keypad";
++            wps_method = join ? "keypad" : "neg:keypad";
 +            wps_pin    = con_id + sizeof("wfd-pin:") - 1;
++        } else if (!join) {
++            wps_method = "neg:pbc";
 +        }
 +
 +        nm_supplicant_interface_p2p_connect(priv->mgmt_iface,
@@ -46,7 +57,7 @@ diff --git a/src/core/supplicant/nm-supplicant-interface.c b/src/core/supplicant
 index 4476c70..162bfda 100644
 --- a/src/core/supplicant/nm-supplicant-interface.c
 +++ b/src/core/supplicant/nm-supplicant-interface.c
-@@ -2956,6 +2956,23 @@ nm_supplicant_interface_p2p_stop_find(NMSupplicantInterface *self)
+@@ -2956,22 +2956,45 @@ nm_supplicant_interface_p2p_stop_find(NMSupplicantInterface *self)
  
  /*****************************************************************************/
  
@@ -70,15 +81,29 @@ index 4476c70..162bfda 100644
  void
  nm_supplicant_interface_p2p_connect(NMSupplicantInterface *self,
                                      const char            *peer,
-@@ -2972,7 +2989,7 @@ nm_supplicant_interface_p2p_connect(NMSupplicantInterface *self,
+                                     const char            *wps_method,
+                                     const char            *wps_pin)
+ {
+     GVariantBuilder builder;
++    gboolean        join = TRUE;
+ 
+     g_return_if_fail(NM_IS_SUPPLICANT_INTERFACE(self));
+ 
++    if (wps_method && g_str_has_prefix(wps_method, "neg:")) {
++        join        = FALSE;
++        wps_method += sizeof("neg:") - 1;
++    }
++
+     g_variant_builder_init(&builder, G_VARIANT_TYPE_VARDICT);
+ 
+     g_variant_builder_add(&builder, "{sv}", "wps_method", g_variant_new_string(wps_method));
      if (wps_pin)
          g_variant_builder_add(&builder, "{sv}", "pin", g_variant_new_string(wps_pin));
      g_variant_builder_add(&builder, "{sv}", "peer", g_variant_new_object_path(peer));
 -    g_variant_builder_add(&builder, "{sv}", "join", g_variant_new_boolean(FALSE));
-+    g_variant_builder_add(&builder, "{sv}", "join", g_variant_new_boolean(TRUE));
++    g_variant_builder_add(&builder, "{sv}", "join", g_variant_new_boolean(join));
      g_variant_builder_add(&builder, "{sv}", "persistent", g_variant_new_boolean(FALSE));
      g_variant_builder_add(&builder, "{sv}", "go_intent", g_variant_new_int32(7));
- 
 diff --git a/src/core/supplicant/nm-supplicant-interface.h b/src/core/supplicant/nm-supplicant-interface.h
 index e77f5a4..fcf1117 100644
 --- a/src/core/supplicant/nm-supplicant-interface.h
