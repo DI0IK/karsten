@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,7 @@ fn from_service_info(info: &ResolvedService) -> DiscoveredService {
 pub struct MdnsRegistry {
     daemon: Arc<ServiceDaemon>,
     active_types: Arc<Mutex<HashSet<&'static str>>>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl MdnsRegistry {
@@ -70,7 +72,13 @@ impl MdnsRegistry {
         Ok(Self {
             daemon: Arc::new(daemon),
             active_types: Arc::new(Mutex::new(HashSet::new())),
+            stopped: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub fn shutdown(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.daemon.shutdown();
     }
 
     /// Browse `service_type` (e.g. `"_googlecast._tcp.local."`) and send full snapshots
@@ -96,11 +104,12 @@ impl MdnsRegistry {
 
         let daemon = Arc::clone(&self.daemon);
         let active_types = Arc::clone(&self.active_types);
+        let stopped = Arc::clone(&self.stopped);
         tokio::task::spawn_blocking(move || {
             let mut last_seen: HashMap<String, Instant> = HashMap::new();
             let mut last_requery = Instant::now();
 
-            loop {
+            while !stopped.load(Ordering::Acquire) {
                 let mut changed = false;
                 match rx.recv_timeout(Duration::from_secs(15)) {
                     Ok(event) => match event {

@@ -42,6 +42,7 @@ impl DaemonState {
 
 pub struct Daemon {
     backends: Vec<Arc<dyn SinkBackend>>,
+    mdns: Option<MdnsRegistry>,
     compositor: Box<dyn CompositorBackend>,
     state: Mutex<DaemonState>,
     op_lock: Mutex<()>,
@@ -58,14 +59,18 @@ impl Daemon {
             Err(e) => warn!("Miracast P2P backend unavailable: {e:#}"),
         }
 
-        match MdnsRegistry::new() {
+        let mdns = match MdnsRegistry::new() {
             Ok(mdns) => {
                 backends.push(Arc::new(MsMiceBackend::new(mdns.clone())));
                 backends.push(Arc::new(ChromecastBackend::new(mdns.clone())));
-                backends.push(Arc::new(AirPlayBackend::new(mdns)));
+                backends.push(Arc::new(AirPlayBackend::new(mdns.clone())));
+                Some(mdns)
             }
-            Err(e) => warn!("mDNS discovery unavailable (MS-MICE/Chromecast/AirPlay disabled): {e:#}"),
-        }
+            Err(e) => {
+                warn!("mDNS discovery unavailable (MS-MICE/Chromecast/AirPlay disabled): {e:#}");
+                None
+            }
+        };
 
         let compositor = detect_compositor();
         info!("Detected compositor backend: {}", compositor.name());
@@ -73,6 +78,7 @@ impl Daemon {
         let (events_tx, _) = broadcast::channel(64);
         let daemon = Arc::new(Self {
             backends,
+            mdns,
             compositor,
             state: Mutex::new(DaemonState {
                 sinks_by_protocol: HashMap::new(),
@@ -207,6 +213,12 @@ impl Daemon {
     pub async fn shutdown(self: &Arc<Self>) {
         info!("Shutting down karstend, cleaning up active sessions");
         let _ = self.disconnect_internal(None).await;
+        if let Some(mdns) = &self.mdns {
+            mdns.shutdown();
+        }
+        for backend in &self.backends {
+            let _ = tokio::time::timeout(Duration::from_secs(1), backend.stop_discovery()).await;
+        }
     }
 
     async fn signal_connect_cancel(&self) {
