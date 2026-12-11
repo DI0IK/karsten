@@ -453,6 +453,7 @@ pub async fn accept_and_negotiate(
                                     if write_all(&mut write_half, &resp).await.is_err() {
                                         break;
                                     }
+                                    let _ = ctrl_tx.send(MediaControl::ForceKeyframe);
                                     let _ = events.send(BackendEvent::StageUpdate("Streaming".into()));
                                 }
                                 "SET_PARAMETER" => {

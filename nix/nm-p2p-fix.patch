@@ -103,7 +103,7 @@ index 4476c70..162bfda 100644
 -    g_variant_builder_add(&builder, "{sv}", "join", g_variant_new_boolean(FALSE));
 +    g_variant_builder_add(&builder, "{sv}", "join", g_variant_new_boolean(join));
      g_variant_builder_add(&builder, "{sv}", "persistent", g_variant_new_boolean(FALSE));
-     g_variant_builder_add(&builder, "{sv}", "go_intent", g_variant_new_int32(7));
+     g_variant_builder_add(&builder, "{sv}", "go_intent", g_variant_new_int32(14));
 diff --git a/src/core/supplicant/nm-supplicant-interface.h b/src/core/supplicant/nm-supplicant-interface.h
 index e77f5a4..fcf1117 100644
 --- a/src/core/supplicant/nm-supplicant-interface.h

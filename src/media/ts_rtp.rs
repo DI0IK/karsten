@@ -150,7 +150,12 @@ impl TsRtpSender {
         datagram.extend_from_slice(batch);
         self.rtp_seq = self.rtp_seq.wrapping_add(1);
         batch.clear();
-        let _ = self.socket.send(&datagram)?;
+        // Ignore ConnectionRefused (ICMP Port Unreachable) while sink hasn't bound its RTP port yet (before SETUP/PLAY).
+        match self.socket.send(&datagram) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
+            Err(e) => return Err(e.into()),
+        }
         Ok(())
     }
 

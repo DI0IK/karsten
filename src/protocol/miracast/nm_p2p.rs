@@ -25,8 +25,8 @@ const NM_AC_IFACE: &str = "org.freedesktop.NetworkManager.Connection.Active";
 
 /// NM_DEVICE_TYPE_WIFI_P2P = 30
 const NM_DEVICE_TYPE_WIFI_P2P: u32 = 30;
-/// WFD Source IE: Primary Source, Available, Control Port 7236, Max Throughput 200 Mbps
-const WFD_SOURCE_IES: &[u8] = b"\x00\x00\x06\x00\x90\x1c\x44\x00\xc8";
+/// WFD Source IE: Primary Source, Available, Preferred Connectivity P2P, Control Port 7236, Max Throughput 200 Mbps
+const WFD_SOURCE_IES: &[u8] = b"\x00\x00\x06\x00\x10\x1c\x44\x00\xc8";
 
 #[derive(Debug, Clone)]
 pub struct NmPeer {
@@ -60,7 +60,20 @@ impl NmP2pClient {
         bail!("No Wi-Fi P2P device found in NetworkManager (is wpa_supplicant running?)")
     }
 
+    /// Best-effort set `WFDIEs` on `wpa_supplicant` so P2P discovery / GO Negotiation
+    /// advertises us as an available WFD Source on port 7236.
+    async fn set_wfd_ies(&self) {
+        let Ok(wpa) = self.uncached_proxy(WPA_PATH, WPA_IFACE).await else {
+            return;
+        };
+        match wpa.set_property("WFDIEs", WFD_SOURCE_IES.to_vec()).await {
+            Ok(()) => debug!("Set wpa_supplicant WFDIEs"),
+            Err(e) => debug!("Could not set wpa_supplicant WFDIEs: {e}"),
+        }
+    }
+
     pub async fn start_find(&self) -> Result<()> {
+        self.set_wfd_ies().await;
         let dev_path = self.find_p2p_device().await?;
         let p2p = Proxy::new(&self.conn, NM_SERVICE, dev_path.as_str(), NM_P2P_IFACE).await?;
 
