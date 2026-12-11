@@ -7,6 +7,35 @@ use crate::types::{CaptureMode, CropRect};
 
 const HEADLESS_OUTPUT_NAME: &str = "karsten-ext";
 
+fn format_extend_monitor_spec(width: u32, height: u32, fps: u32) -> String {
+    format!("{HEADLESS_OUTPUT_NAME},{width}x{height}@{fps},auto-right,1")
+}
+
+fn remove_headless_output_sync() {
+    let _ = std::process::Command::new("hyprctl")
+        .args(["output", "remove", HEADLESS_OUTPUT_NAME])
+        .status();
+}
+
+/// Ensures `karsten-ext` is removed if `start_capture` fails or is cancelled mid-await.
+struct HeadlessOutputGuard {
+    active: bool,
+}
+
+impl HeadlessOutputGuard {
+    fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for HeadlessOutputGuard {
+    fn drop(&mut self) {
+        if self.active {
+            remove_headless_output_sync();
+        }
+    }
+}
+
 pub struct HyprlandBackend;
 
 #[async_trait::async_trait]
@@ -30,6 +59,12 @@ impl CompositorBackend for HyprlandBackend {
                 Ok(CaptureSession::new(ps.fd, ps.node_id, None, Some(ps.keep_alive)))
             }
             CaptureMode::Extend { width, height, fps } => {
+                // Clean up any stale headless output left behind by a prior crash.
+                let _ = Command::new("hyprctl")
+                    .args(["output", "remove", HEADLESS_OUTPUT_NAME])
+                    .status()
+                    .await;
+
                 info!("Creating Hyprland headless output {HEADLESS_OUTPUT_NAME} ({width}x{height}@{fps})");
                 let status = Command::new("hyprctl")
                     .args(["output", "create", "headless", HEADLESS_OUTPUT_NAME])
@@ -39,8 +74,9 @@ impl CompositorBackend for HyprlandBackend {
                 if !status.success() {
                     bail!("hyprctl output create headless failed");
                 }
+                let guard = HeadlessOutputGuard { active: true };
 
-                let mon_spec = format!("{HEADLESS_OUTPUT_NAME},{width}x{height}@{fps},auto,1");
+                let mon_spec = format_extend_monitor_spec(*width, *height, *fps);
                 let _ = Command::new("hyprctl")
                     .args(["keyword", "monitor", &mon_spec])
                     .status()
@@ -49,24 +85,13 @@ impl CompositorBackend for HyprlandBackend {
                 // Small delay so xdg-desktop-portal-hyprland sees the new output
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-                let res = portal::open_portal_screencast(false).await;
-                let ps = match res {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = Command::new("hyprctl")
-                            .args(["output", "remove", HEADLESS_OUTPUT_NAME])
-                            .status()
-                            .await;
-                        return Err(e);
-                    }
-                };
+                let ps = portal::open_portal_screencast(false).await?;
+                guard.disarm();
 
                 let keep_alive = ps.keep_alive;
                 let cleanup = Box::new(move || {
                     keep_alive();
-                    let _ = std::process::Command::new("hyprctl")
-                        .args(["output", "remove", HEADLESS_OUTPUT_NAME])
-                        .status();
+                    remove_headless_output_sync();
                 });
 
                 Ok(CaptureSession::new(ps.fd, ps.node_id, None, Some(cleanup)))
@@ -105,5 +130,18 @@ impl CompositorBackend for HyprlandBackend {
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extend_monitor_uses_auto_right_placement() {
+        assert_eq!(
+            format_extend_monitor_spec(1920, 1080, 60),
+            "karsten-ext,1920x1080@60,auto-right,1"
+        );
     }
 }

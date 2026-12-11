@@ -135,8 +135,8 @@ pub async fn run_mirror_stream(
             frame = frame_rx.recv() => {
                 let Some(f) = frame else { break; };
                 if let AirPlayFrame::VideoAvcc { data, pts_us, sps_pps, .. } = f {
-                    if !sent_config {
-                        if let Some((sps, pps)) = sps_pps {
+                    if !sent_config
+                        && let Some((sps, pps)) = sps_pps {
                             let cfg = build_avcc_config(&sps, &pps);
                             let pkt = build_mirror_packet(1, pts_us, &cfg);
                             if video_tcp.write_all(&pkt).await.is_err() {
@@ -144,7 +144,6 @@ pub async fn run_mirror_stream(
                             }
                             sent_config = true;
                         }
-                    }
                     if sent_config && !data.is_empty() {
                         let pkt = build_mirror_packet(0, pts_us, &data);
                         if video_tcp.write_all(&pkt).await.is_err() {

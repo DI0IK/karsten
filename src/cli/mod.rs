@@ -96,20 +96,33 @@ pub async fn ensure_daemon() -> Result<UnixStream> {
         return Ok(stream);
     }
 
-    // Auto-start karstend in the background
-    let exe = std::env::current_exe().unwrap_or_else(|_| "karstend".into());
-    let karstend_bin = exe
-        .parent()
-        .map(|p| p.join("karstend"))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| "karstend".into());
-
-    std::process::Command::new(karstend_bin)
+    // Prefer starting the systemd user service if installed so logs and lifecycle
+    // are managed by systemd; fall back to spawning karstend directly.
+    let started_via_systemd = tokio::process::Command::new("systemctl")
+        .args(["--user", "start", "karstend.service"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .context("Failed to auto-start karstend")?;
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !started_via_systemd {
+        let exe = std::env::current_exe().unwrap_or_else(|_| "karstend".into());
+        let karstend_bin = exe
+            .parent()
+            .map(|p| p.join("karstend"))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| "karstend".into());
+
+        std::process::Command::new(karstend_bin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Failed to auto-start karstend")?;
+    }
 
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_millis(100)).await;

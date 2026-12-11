@@ -164,11 +164,10 @@ pub fn parse_client_rtp_port(body: &str) -> Option<u16> {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("wfd_client_rtp_ports:") {
             for token in rest.split_whitespace() {
-                if let Ok(port) = token.parse::<u16>() {
-                    if port > 0 {
+                if let Ok(port) = token.parse::<u16>()
+                    && port > 0 {
                         return Some(port);
                     }
-                }
             }
         }
     }
@@ -230,7 +229,7 @@ pub async fn accept_and_negotiate(
     let mut m2_done = false;
     while !(m1_done && m2_done) {
         match read_rtsp_message(&mut reader).await? {
-            RtspMessage::Response { status, .. } if status == 200 => {
+            RtspMessage::Response { status: 200, .. } => {
                 m1_done = true;
             }
             RtspMessage::Response { status, reason, .. } => {
@@ -302,17 +301,22 @@ pub async fn accept_and_negotiate(
     let uibc_lines = if uibc_enabled {
         if let Some(cap) = uibc::parse_uibc_capability(&m3_resp_body) {
             if cap.generic_touch {
-                let uibc_port = cap.port.unwrap_or(uibc::DEFAULT_UIBC_PORT);
-                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-                match uibc::spawn_uibc_listener(uibc_port, 1920, 1080, crop, stop_rx).await {
-                    Ok(()) => {
-                        uibc_stop_tx = Some(stop_tx);
-                        info!("UIBC touch receive enabled on port {uibc_port}");
-                        uibc::format_uibc_m4_params(uibc_port)
-                    }
-                    Err(e) => {
-                        warn!("Failed to start UIBC listener: {e:#}");
-                        String::new()
+                if let Err(e) = uibc::check_inputd_available().await {
+                    warn!("UIBC touch unavailable ({e:#}); continuing without touch input");
+                    String::new()
+                } else {
+                    let uibc_port = cap.port.unwrap_or(uibc::DEFAULT_UIBC_PORT);
+                    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+                    match uibc::spawn_uibc_listener(uibc_port, 1920, 1080, crop, stop_rx).await {
+                        Ok(()) => {
+                            uibc_stop_tx = Some(stop_tx);
+                            info!("UIBC touch receive enabled on port {uibc_port}");
+                            uibc::format_uibc_m4_params(uibc_port)
+                        }
+                        Err(e) => {
+                            warn!("Failed to start UIBC listener: {e:#}");
+                            String::new()
+                        }
                     }
                 }
             } else {
@@ -402,7 +406,11 @@ pub async fn accept_and_negotiate(
                         &[("Session", session_id)],
                         "wfd_trigger_method: TEARDOWN\r\n",
                     );
-                    let _ = write_all(&mut write_half, &td).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        write_all(&mut write_half, &td),
+                    )
+                    .await;
                     // Give the sink a brief moment to process TEARDOWN before dropping Wi-Fi
                     let _ = tokio::time::timeout(Duration::from_millis(300), read_rtsp_message(&mut reader)).await;
                     let _ = ctrl_tx.send(MediaControl::Stop);
@@ -469,6 +477,9 @@ pub async fn accept_and_negotiate(
                                     let _ = write_all(&mut write_half, &resp).await;
                                 }
                                 "TEARDOWN" => {
+                                    if let Some(tx) = uibc_stop_tx.take() {
+                                        let _ = tx.send(());
+                                    }
                                     let resp = format_response(200, "OK", cseq, &[("Session", session_id)], "");
                                     let _ = write_all(&mut write_half, &resp).await;
                                     let _ = ctrl_tx.send(MediaControl::Stop);
@@ -483,6 +494,9 @@ pub async fn accept_and_negotiate(
                         }
                         Ok(RtspMessage::Response { .. }) => {}
                         Err(e) => {
+                            if let Some(tx) = uibc_stop_tx.take() {
+                                let _ = tx.send(());
+                            }
                             let _ = ctrl_tx.send(MediaControl::Stop);
                             let _ = events.send(BackendEvent::Disconnected(Some(e.to_string())));
                             break;

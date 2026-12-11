@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tracing::{error, info, warn};
 
 use crate::capture::{CompositorBackend, detect_compositor};
@@ -23,6 +24,8 @@ struct DaemonState {
     cast_state: CastState,
     active_pipeline: Option<ActivePipeline>,
     active_backend_idx: Option<usize>,
+    session_gen: u64,
+    connect_cancel: Option<watch::Sender<bool>>,
 }
 
 impl DaemonState {
@@ -32,7 +35,7 @@ impl DaemonState {
             .values()
             .flat_map(|v| v.iter().cloned())
             .collect();
-        all.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        all.sort_by_key(|a| a.name.to_lowercase());
         all
     }
 }
@@ -41,6 +44,8 @@ pub struct Daemon {
     backends: Vec<Arc<dyn SinkBackend>>,
     compositor: Box<dyn CompositorBackend>,
     state: Mutex<DaemonState>,
+    op_lock: Mutex<()>,
+    discovery_tx: Mutex<Option<mpsc::UnboundedSender<(SinkProtocol, BackendEvent)>>>,
     events_tx: broadcast::Sender<DaemonEvent>,
 }
 
@@ -74,7 +79,11 @@ impl Daemon {
                 cast_state: CastState::Idle,
                 active_pipeline: None,
                 active_backend_idx: None,
+                session_gen: 0,
+                connect_cancel: None,
             }),
+            op_lock: Mutex::new(()),
+            discovery_tx: Mutex::new(None),
             events_tx,
         });
 
@@ -82,65 +91,88 @@ impl Daemon {
         Ok(daemon)
     }
 
-    fn start_discovery_all(
-        self: &Arc<Self>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        Box::pin(async move {
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            for backend in &self.backends {
-                let proto = backend.protocol();
-                let (b_tx, mut b_rx) = mpsc::unbounded_channel();
-                if let Err(e) = backend.start_discovery(b_tx).await {
-                    warn!("Discovery failed for {proto}: {e}");
-                    continue;
+    async fn spawn_backend_discovery(
+        backend: &Arc<dyn SinkBackend>,
+        agg_tx: &mpsc::UnboundedSender<(SinkProtocol, BackendEvent)>,
+    ) {
+        let proto = backend.protocol();
+        let (b_tx, mut b_rx) = mpsc::unbounded_channel();
+        if let Err(e) = backend.start_discovery(b_tx).await {
+            warn!("Discovery failed for {proto}: {e}");
+            return;
+        }
+        let agg_tx = agg_tx.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = b_rx.recv().await {
+                if agg_tx.send((proto, ev)).is_err() {
+                    break;
                 }
-                let agg_tx = tx.clone();
-                tokio::spawn(async move {
-                    while let Some(ev) = b_rx.recv().await {
-                        if agg_tx.send((proto, ev)).is_err() {
-                            break;
-                        }
-                    }
-                });
             }
+        });
+    }
 
-            let this = Arc::clone(self);
-            tokio::spawn(async move {
-                while let Some((proto, ev)) = rx.recv().await {
-                    match ev {
-                        BackendEvent::SinksChanged(sinks) => {
-                            let merged = {
-                                let mut st = this.state.lock().await;
-                                st.sinks_by_protocol.insert(proto, sinks);
-                                st.merged_sinks()
-                            };
-                            let _ = this.events_tx.send(DaemonEvent::SinksUpdated { sinks: merged });
-                        }
-                        BackendEvent::StageUpdate(stage) => {
+    async fn start_discovery_all(self: &Arc<Self>) {
+        if self.discovery_tx.lock().await.is_some() {
+            // Discovery aggregator is already running; only refresh Miracast P2P find.
+            self.restart_miracast_discovery().await;
+            return;
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *self.discovery_tx.lock().await = Some(tx.clone());
+
+        for backend in &self.backends {
+            Self::spawn_backend_discovery(backend, &tx).await;
+        }
+
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some((proto, ev)) = rx.recv().await {
+                match ev {
+                    BackendEvent::SinksChanged(sinks) => {
+                        let merged = {
                             let mut st = this.state.lock().await;
-                            if let CastState::Connecting {
-                                sink_name,
-                                protocol,
-                                ..
-                            } = &st.cast_state
-                            {
-                                let next = CastState::Connecting {
-                                    sink_name: sink_name.clone(),
-                                    protocol: *protocol,
-                                    stage,
-                                };
-                                st.cast_state = next.clone();
-                                let _ = this.events_tx.send(DaemonEvent::StateChanged { state: next });
-                            }
-                        }
-                        BackendEvent::Disconnected(reason) => {
-                            warn!("Backend {proto} disconnected: {reason:?}");
-                            let _ = this.disconnect_internal().await;
+                            st.sinks_by_protocol.insert(proto, sinks);
+                            st.merged_sinks()
+                        };
+                        let _ = this.events_tx.send(DaemonEvent::SinksUpdated { sinks: merged });
+                    }
+                    BackendEvent::StageUpdate(stage) => {
+                        let mut st = this.state.lock().await;
+                        if let CastState::Connecting {
+                            sink_name,
+                            protocol,
+                            ..
+                        } = &st.cast_state
+                        {
+                            let next = CastState::Connecting {
+                                sink_name: sink_name.clone(),
+                                protocol: *protocol,
+                                stage,
+                            };
+                            st.cast_state = next.clone();
+                            let _ = this.events_tx.send(DaemonEvent::StateChanged { state: next });
                         }
                     }
+                    BackendEvent::Disconnected(reason) => {
+                        warn!("Backend {proto} disconnected: {reason:?}");
+                        let sess_gen = this.state.lock().await.session_gen;
+                        let _ = this.disconnect_internal(Some(sess_gen)).await;
+                    }
                 }
-            });
-        })
+            }
+        });
+    }
+
+    async fn restart_miracast_discovery(&self) {
+        let Some(tx) = self.discovery_tx.lock().await.clone() else {
+            return;
+        };
+        for backend in &self.backends {
+            if backend.protocol() == SinkProtocol::MiracastP2p {
+                Self::spawn_backend_discovery(backend, &tx).await;
+            }
+        }
     }
 
     async fn set_state(&self, state: CastState) {
@@ -172,24 +204,65 @@ impl Daemon {
         Some((idx, sink))
     }
 
-    async fn disconnect_internal(self: &Arc<Self>) -> Result<()> {
+    pub async fn shutdown(self: &Arc<Self>) {
+        info!("Shutting down karstend, cleaning up active sessions");
+        let _ = self.disconnect_internal(None).await;
+    }
+
+    async fn signal_connect_cancel(&self) {
+        if let Some(tx) = self.state.lock().await.connect_cancel.take() {
+            let _ = tx.send(true);
+        }
+    }
+
+    async fn disconnect_locked(&self, expected_gen: Option<u64>) -> Result<bool> {
         let (pipeline, backend_idx) = {
             let mut st = self.state.lock().await;
+            if let Some(g) = expected_gen
+                && st.session_gen != g {
+                    return Ok(false);
+                }
+            st.session_gen = st.session_gen.wrapping_add(1);
+            st.connect_cancel = None;
             (st.active_pipeline.take(), st.active_backend_idx.take())
         };
+
+        // Disconnect the protocol backend first so network ports/listeners and channels
+        // (RTSP 7236, UIBC 19001, AirPlay/Cast) close immediately before joining threads.
+        let mut was_miracast = false;
+        if let Some(idx) = backend_idx
+            && let Some(b) = self.backends.get(idx) {
+                was_miracast = b.protocol() == SinkProtocol::MiracastP2p;
+                if tokio::time::timeout(Duration::from_secs(3), b.disconnect())
+                    .await
+                    .is_err()
+                {
+                    warn!("Timed out waiting for {} backend disconnect", b.protocol());
+                }
+            }
+
         if let Some(p) = pipeline {
-            p.stop();
-        }
-        if let Some(idx) = backend_idx {
-            if let Some(b) = self.backends.get(idx) {
-                let _ = b.disconnect().await;
+            let stop_res = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::task::spawn_blocking(move || p.stop()),
+            )
+            .await;
+            if stop_res.is_err() {
+                warn!("Timed out stopping media pipeline");
             }
         }
+
         self.set_state(CastState::Idle).await;
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
-            Box::pin(this.start_discovery_all()).await;
-        });
+        Ok(was_miracast)
+    }
+
+    async fn disconnect_internal(self: &Arc<Self>, expected_gen: Option<u64>) -> Result<()> {
+        self.signal_connect_cancel().await;
+        let _guard = self.op_lock.lock().await;
+        let was_miracast = self.disconnect_locked(expected_gen).await?;
+        if was_miracast {
+            self.restart_miracast_discovery().await;
+        }
         Ok(())
     }
 
@@ -201,12 +274,18 @@ impl Daemon {
         audio: bool,
         touch: bool,
     ) -> Result<()> {
+        self.signal_connect_cancel().await;
+        let _guard = self.op_lock.lock().await;
+
         let needs_disconnect = {
             let st = self.state.lock().await;
             st.active_pipeline.is_some() || st.active_backend_idx.is_some()
         };
         if needs_disconnect {
-            let _ = self.disconnect_internal().await;
+            let was_miracast = self.disconnect_locked(None).await?;
+            if was_miracast {
+                self.restart_miracast_discovery().await;
+            }
         }
 
         let (backend_idx, sink) = self
@@ -215,6 +294,13 @@ impl Daemon {
             .ok_or_else(|| anyhow::anyhow!("Sink '{sink_id}' not found"))?;
 
         let backend = Arc::clone(&self.backends[backend_idx]);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let my_gen = {
+            let mut st = self.state.lock().await;
+            st.session_gen = st.session_gen.wrapping_add(1);
+            st.connect_cancel = Some(cancel_tx);
+            st.session_gen
+        };
 
         self.set_state(CastState::Connecting {
             sink_name: sink.name.clone(),
@@ -231,15 +317,19 @@ impl Daemon {
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
                     BackendEvent::StageUpdate(stage) => {
-                        this.set_state(CastState::Connecting {
-                            sink_name: sink_name_ev.clone(),
-                            protocol: sink_proto,
-                            stage,
-                        })
-                        .await;
+                        let mut st = this.state.lock().await;
+                        if st.session_gen == my_gen {
+                            let next = CastState::Connecting {
+                                sink_name: sink_name_ev.clone(),
+                                protocol: sink_proto,
+                                stage,
+                            };
+                            st.cast_state = next.clone();
+                            let _ = this.events_tx.send(DaemonEvent::StateChanged { state: next });
+                        }
                     }
                     BackendEvent::Disconnected(_) => {
-                        let _ = this.disconnect_internal().await;
+                        let _ = this.disconnect_internal(Some(my_gen)).await;
                         break;
                     }
                     BackendEvent::SinksChanged(_) => {}
@@ -247,74 +337,88 @@ impl Daemon {
             }
         });
 
-        let (capture, target, ctrl_rx) = if matches!(mode, CaptureMode::Region) && touch {
-            let capture = match self.compositor.start_capture(&mode).await {
-                Ok(c) => c,
-                Err(e) => {
-                    self.set_state(CastState::Error {
-                        message: e.to_string(),
-                    })
-                    .await;
-                    return Err(e);
-                }
-            };
-            let params = ConnectParams {
-                pin: pin.as_deref(),
-                audio,
-                touch,
-                crop: capture.crop,
-            };
-            match backend.connect(&sink.id, params, ev_tx).await {
-                Ok((target, ctrl_rx)) => (capture, target, ctrl_rx),
-                Err(e) => {
-                    capture.cleanup();
-                    self.set_state(CastState::Error {
-                        message: e.to_string(),
-                    })
-                    .await;
-                    return Err(e);
-                }
-            }
-        } else {
-            // Start handshake immediately alongside screen capture selection so any PIN
-            // doesn't expire while the user picks a monitor.
-            let params = ConnectParams {
-                pin: pin.as_deref(),
-                audio,
-                touch,
-                crop: None,
-            };
-            let (capture_res, connect_res) = tokio::join!(
-                self.compositor.start_capture(&mode),
-                backend.connect(&sink.id, params, ev_tx),
-            );
-
-            let capture = match capture_res {
-                Ok(c) => c,
-                Err(e) => {
-                    if connect_res.is_ok() {
-                        let _ = backend.disconnect().await;
+        let connect_fut = async {
+            if matches!(mode, CaptureMode::Region) && touch {
+                let capture = self.compositor.start_capture(&mode).await?;
+                let params = ConnectParams {
+                    pin: pin.as_deref(),
+                    audio,
+                    touch,
+                    crop: capture.crop,
+                };
+                match backend.connect(&sink.id, params, ev_tx).await {
+                    Ok((target, ctrl_rx)) => Ok((capture, target, ctrl_rx)),
+                    Err(e) => {
+                        capture.cleanup();
+                        Err(e)
                     }
-                    self.set_state(CastState::Error {
-                        message: e.to_string(),
-                    })
-                    .await;
-                    return Err(e);
                 }
-            };
+            } else {
+                // Start handshake immediately alongside screen capture selection so any PIN
+                // doesn't expire while the user picks a monitor.
+                let params = ConnectParams {
+                    pin: pin.as_deref(),
+                    audio,
+                    touch,
+                    crop: None,
+                };
+                let (capture_res, connect_res) = tokio::join!(
+                    self.compositor.start_capture(&mode),
+                    backend.connect(&sink.id, params, ev_tx),
+                );
 
-            let (target, ctrl_rx) = match connect_res {
-                Ok(v) => v,
-                Err(e) => {
-                    capture.cleanup();
-                    self.set_state(CastState::Error {
-                        message: e.to_string(),
-                    })
-                    .await;
-                    return Err(e);
+                let capture = match capture_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if connect_res.is_ok() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                backend.disconnect(),
+                            )
+                            .await;
+                        }
+                        return Err(e);
+                    }
+                };
+
+                let (target, ctrl_rx) = match connect_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        capture.cleanup();
+                        return Err(e);
+                    }
+                };
+                Ok((capture, target, ctrl_rx))
+            }
+        };
+
+        let setup_res = tokio::select! {
+            res = connect_fut => res,
+            _ = cancel_rx.changed() => {
+                // connect_fut is dropped here, triggering HeadlessOutputGuard / AbortOnDrop cleanup.
+                let _ = tokio::time::timeout(Duration::from_secs(2), backend.disconnect()).await;
+                self.state.lock().await.connect_cancel = None;
+                self.set_state(CastState::Idle).await;
+                if sink.protocol == SinkProtocol::MiracastP2p {
+                    self.restart_miracast_discovery().await;
                 }
-            };
-            (capture, target, ctrl_rx)
+                anyhow::bail!("Connection cancelled");
+            }
+        };
+
+        let (capture, target, ctrl_rx) = match setup_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.state.lock().await.connect_cancel = None;
+                self.set_state(CastState::Error {
+                    message: format!("{e:#}"),
+                })
+                .await;
+                if sink.protocol == SinkProtocol::MiracastP2p {
+                    self.restart_miracast_discovery().await;
+                }
+                return Err(e);
+            }
         };
 
         let resolution = target.resolution_label();
@@ -322,11 +426,15 @@ impl Daemon {
         let active = match media::start_pipeline(capture, target, ctrl_rx) {
             Ok(p) => p,
             Err(e) => {
-                let _ = backend.disconnect().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), backend.disconnect()).await;
+                self.state.lock().await.connect_cancel = None;
                 self.set_state(CastState::Error {
-                    message: e.to_string(),
+                    message: format!("{e:#}"),
                 })
                 .await;
+                if sink.protocol == SinkProtocol::MiracastP2p {
+                    self.restart_miracast_discovery().await;
+                }
                 return Err(e);
             }
         };
@@ -334,6 +442,7 @@ impl Daemon {
         let encoder_name = active.encoder_name.clone();
         {
             let mut st = self.state.lock().await;
+            st.connect_cancel = None;
             st.active_pipeline = Some(active);
             st.active_backend_idx = Some(backend_idx);
         }
@@ -441,10 +550,6 @@ impl Daemon {
                         Ok(()) => Response::Ok,
                         Err(e) => {
                             error!("Connect failed: {e:#}");
-                            self.set_state(CastState::Error {
-                                message: format!("{e:#}"),
-                            })
-                            .await;
                             Response::Error {
                                 message: format!("{e:#}"),
                             }
@@ -453,7 +558,7 @@ impl Daemon {
                     write_json(&mut write_half, &resp).await?;
                 }
                 Request::Disconnect => {
-                    let _ = self.disconnect_internal().await;
+                    let _ = self.disconnect_internal(None).await;
                     write_json(&mut write_half, &Response::Ok).await?;
                 }
                 Request::Status => {

@@ -1,9 +1,10 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::input::{TouchCommand, inputd_socket_path};
@@ -103,7 +104,7 @@ pub fn decode_uibc_packet(buf: &[u8]) -> Option<(usize, Option<UibcGenericEvent>
     let ie_data = body.get(3..3 + ie_len)?;
 
     let ev = match ie_id {
-        0 | 1 | 2 => {
+        0..=2 => {
             // Byte 0 of ie_data: num_pointers
             // Followed by num_pointers * 5 bytes: (pointer_id: u8, x: u16 BE, y: u16 BE)
             if ie_data.is_empty() {
@@ -156,6 +157,26 @@ pub fn map_uibc_coords(
     }
 }
 
+/// Verify that `karsten-inputd` is reachable and we have permission to connect.
+pub async fn check_inputd_available() -> Result<()> {
+    let sock_path = inputd_socket_path();
+    let res = tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(&sock_path))
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out connecting to {}", sock_path.display()))?;
+    match res {
+        Ok(_stream) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            anyhow::bail!(
+                "Permission denied connecting to {} (ensure your user is in the 'karsten' group)",
+                sock_path.display()
+            )
+        }
+        Err(e) => {
+            anyhow::bail!("Failed to connect to {}: {e}", sock_path.display())
+        }
+    }
+}
+
 /// Spawn UIBC TCP listener on `port`, forwarding decoded touch events to `karsten-inputd`.
 pub async fn spawn_uibc_listener(
     port: u16,
@@ -167,23 +188,43 @@ pub async fn spawn_uibc_listener(
     let listener = TcpListener::bind(("0.0.0.0", port)).await?;
     info!("UIBC TCP listener bound on 0.0.0.0:{port}");
 
+    let (shutdown_tx, _) = watch::channel(false);
+
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = &mut stop_rx => {
                     debug!("UIBC listener stopping");
+                    let _ = shutdown_tx.send(true);
                     break;
                 }
                 res = listener.accept() => {
                     match res {
                         Ok((stream, addr)) => {
                             info!("Miracast sink connected UIBC from {addr}");
-                            if let Err(e) = handle_uibc_client(stream, addr, stream_w, stream_h, crop).await {
-                                warn!("UIBC session ended ({addr}): {e:#}");
-                            }
+                            let mut client_shutdown = shutdown_tx.subscribe();
+                            let shutdown_on_perm_err = shutdown_tx.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = handle_uibc_client(
+                                    stream,
+                                    addr,
+                                    stream_w,
+                                    stream_h,
+                                    crop,
+                                    &mut client_shutdown,
+                                )
+                                .await
+                                {
+                                    warn!("UIBC session ended ({addr}): {e:#}");
+                                    if e.to_string().contains("Permission denied") {
+                                        let _ = shutdown_on_perm_err.send(true);
+                                    }
+                                }
+                            });
                         }
                         Err(e) => {
                             warn!("UIBC accept error: {e}");
+                            let _ = shutdown_tx.send(true);
                             break;
                         }
                     }
@@ -201,7 +242,11 @@ async fn handle_uibc_client(
     stream_w: u32,
     stream_h: u32,
     crop: Option<CropRect>,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
+    if *shutdown_rx.borrow() {
+        return Ok(());
+    }
     let sock_path = inputd_socket_path();
     let mut inputd = UnixStream::connect(&sock_path).await.map_err(|e| {
         anyhow::anyhow!(
@@ -220,7 +265,15 @@ async fn handle_uibc_client(
     let mut tmp = [0u8; 1024];
 
     loop {
-        let n = tcp.read(&mut tmp).await?;
+        let n = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = tcp.read(&mut tmp) => res?,
+        };
         if n == 0 {
             break;
         }
@@ -333,5 +386,38 @@ mod tests {
         let (x, y) = map_uibc_coords(960, 540, 1920, 1080, crop);
         assert_eq!(x, 500);
         assert_eq!(y, 500);
+    }
+
+    #[tokio::test]
+    async fn uibc_listener_stops_while_client_connected() {
+        // Find an ephemeral free port
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let (stop_tx, stop_rx) = oneshot::channel();
+        spawn_uibc_listener(port, 1920, 1080, None, stop_rx)
+            .await
+            .unwrap();
+
+        let client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        // Give accept loop a moment to spawn handle_uibc_client
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Trigger stop while client is still open; port must become re-bindable promptly
+        let _ = stop_tx.send(());
+        drop(client);
+
+        let mut rebound = false;
+        for _ in 0..20 {
+            if TcpListener::bind(("0.0.0.0", port)).await.is_ok() {
+                rebound = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(rebound, "UIBC port {port} stayed open after stop_tx");
     }
 }

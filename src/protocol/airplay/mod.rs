@@ -148,18 +148,15 @@ impl SinkBackend for AirPlayBackend {
 
         // 1. Query receiver /info
         let (info_status, info_body) = http_exchange(&mut ctrl, "GET", "/info", None, &[]).await?;
-        if info_status == 200 {
-            if let Ok(plist::Value::Dictionary(dict)) = plist::from_bytes::<plist::Value>(&info_body) {
-                if let Some(plist::Value::Integer(feat)) = dict.get("features") {
-                    if let Some(f) = feat.as_unsigned() {
+        if info_status == 200
+            && let Ok(plist::Value::Dictionary(dict)) = plist::from_bytes::<plist::Value>(&info_body)
+                && let Some(plist::Value::Integer(feat)) = dict.get("features")
+                    && let Some(f) = feat.as_unsigned() {
                         // Bit 14 (0x4000) / FairPlay SAP requirement check if MFi/FairPlay enforced
                         if (f & (1 << 14)) != 0 && params.pin.is_none() {
                             info!("AirPlay receiver advertises FairPlay/MFi bit; attempting open stream");
                         }
                     }
-                }
-            }
-        }
 
         // 2. HAP Pair-Setup if PIN was supplied
         if let Some(pin) = params.pin {

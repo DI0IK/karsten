@@ -77,7 +77,7 @@ impl Fmp4Muxer {
                 anyhow::bail!("avio_alloc_context failed");
             }
             (*fmt_ctx).pb = avio_ctx;
-            (*fmt_ctx).flags |= ffi::AVFMT_FLAG_CUSTOM_IO as i32;
+            (*fmt_ctx).flags |= ffi::AVFMT_FLAG_CUSTOM_IO;
 
             let v_st = ffi::avformat_new_stream(fmt_ctx, ptr::null());
             if v_st.is_null() {
@@ -180,7 +180,7 @@ impl Fmp4Muxer {
             (*pkt).pts = pts_90k as i64;
             (*pkt).dts = pts_90k as i64;
             if is_idr {
-                (*pkt).flags |= ffi::AV_PKT_FLAG_KEY as i32;
+                (*pkt).flags |= ffi::AV_PKT_FLAG_KEY;
             }
             let _ = ffi::av_interleaved_write_frame(self.fmt_ctx, pkt);
             ffi::av_packet_free(&mut pkt);

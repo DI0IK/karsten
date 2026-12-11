@@ -170,8 +170,8 @@ impl SinkBackend for ChromecastBackend {
             loop {
                 let msg = read_cast_message(&mut reader).await?;
                 if msg.namespace == NS_HEARTBEAT {
-                    if let Some(p) = &msg.payload_utf8 {
-                        if p.contains("PING") {
+                    if let Some(p) = &msg.payload_utf8
+                        && p.contains("PING") {
                             let _ = send_cast_message(
                                 &mut writer,
                                 &CastMessage::utf8(
@@ -183,16 +183,15 @@ impl SinkBackend for ChromecastBackend {
                             )
                             .await;
                         }
-                    }
                     continue;
                 }
-                if msg.namespace == NS_RECEIVER {
-                    if let Some(txt) = &msg.payload_utf8 {
-                        if let Ok(v) = serde_json::from_str::<Value>(txt) {
-                            if let Some(apps) = v["status"]["applications"].as_array() {
+                if msg.namespace == NS_RECEIVER
+                    && let Some(txt) = &msg.payload_utf8
+                        && let Ok(v) = serde_json::from_str::<Value>(txt)
+                            && let Some(apps) = v["status"]["applications"].as_array() {
                                 for app in apps {
-                                    if app["appId"].as_str() == Some(DEFAULT_MEDIA_RECEIVER_APP_ID) {
-                                        if let (Some(tid), Some(sid)) = (
+                                    if app["appId"].as_str() == Some(DEFAULT_MEDIA_RECEIVER_APP_ID)
+                                        && let (Some(tid), Some(sid)) = (
                                             app["transportId"].as_str(),
                                             app["sessionId"].as_str(),
                                         ) {
@@ -201,12 +200,8 @@ impl SinkBackend for ChromecastBackend {
                                                 sid.to_string(),
                                             ));
                                         }
-                                    }
                                 }
                             }
-                        }
-                    }
-                }
             }
         })
         .await

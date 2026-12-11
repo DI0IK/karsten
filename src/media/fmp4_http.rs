@@ -55,6 +55,12 @@ impl Fmp4Broadcaster {
     }
 }
 
+impl Default for Fmp4Broadcaster {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn starts_with_moof_after_init(init: &[u8]) -> bool {
     // Once we have at least ftyp+moov (> 32 bytes), any subsequent moof triggers streaming mode.
     init.len() > 32 && init.windows(4).any(|w| w == b"moov")

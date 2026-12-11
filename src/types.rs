@@ -74,8 +74,10 @@ pub struct SinkInfo {
 /// Screen capture mode requested by the client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
+#[derive(Default)]
 pub enum CaptureMode {
     /// Mirror a monitor or window selected via xdg-desktop-portal.
+    #[default]
     Mirror,
     /// Create a virtual extended monitor (compositor-specific, e.g. Hyprland headless).
     Extend {
@@ -100,11 +102,6 @@ fn default_fps() -> u32 {
     30
 }
 
-impl Default for CaptureMode {
-    fn default() -> Self {
-        Self::Mirror
-    }
-}
 
 impl std::fmt::Display for CaptureMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

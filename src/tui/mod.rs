@@ -136,8 +136,8 @@ async fn event_loop(
 
         terminal.draw(|f| draw(f, app))?;
 
-        if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
+        if event::poll(Duration::from_millis(100))?
+            && let Event::Key(key) = event::read()? {
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
@@ -284,7 +284,6 @@ async fn event_loop(
                     _ => {}
                 }
             }
-        }
     }
     Ok(())
 }

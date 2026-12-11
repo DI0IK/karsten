@@ -25,8 +25,25 @@ const NM_AC_IFACE: &str = "org.freedesktop.NetworkManager.Connection.Active";
 
 /// NM_DEVICE_TYPE_WIFI_P2P = 30
 const NM_DEVICE_TYPE_WIFI_P2P: u32 = 30;
+const PEER_STALE_SECS: i64 = 60;
 /// WFD Source IE: Primary Source, Available, Preferred Connectivity P2P, Control Port 7236, Max Throughput 200 Mbps
 const WFD_SOURCE_IES: &[u8] = b"\x00\x00\x06\x00\x10\x1c\x44\x00\xc8";
+
+fn system_uptime_secs() -> Option<i64> {
+    let raw = std::fs::read_to_string("/proc/uptime").ok()?;
+    let first = raw.split_whitespace().next()?;
+    first.parse::<f64>().ok().map(|v| v as i64)
+}
+
+fn is_peer_fresh(last_seen: i32, uptime_secs: Option<i64>, max_age_secs: i64) -> bool {
+    if last_seen <= 0 {
+        return true;
+    }
+    match uptime_secs {
+        Some(up) => up.saturating_sub(last_seen as i64) <= max_age_secs,
+        None => true,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct NmPeer {
@@ -97,10 +114,11 @@ impl NmP2pClient {
         let p2p = Proxy::new(&self.conn, NM_SERVICE, dev_path.as_str(), NM_P2P_IFACE).await?;
         let peer_paths: Vec<OwnedObjectPath> = p2p.get_property("Peers").await?;
         let wps_methods = self.query_wps_config_methods().await;
+        let uptime = system_uptime_secs();
 
         let mut peers = Vec::new();
         for path in peer_paths {
-            if let Ok(peer) = self.read_peer(&path, &wps_methods).await {
+            if let Ok(peer) = self.read_peer(&path, &wps_methods, uptime).await {
                 peers.push(peer);
             }
         }
@@ -186,8 +204,13 @@ impl NmP2pClient {
         &self,
         path: &OwnedObjectPath,
         wps_methods: &HashMap<String, (u16, u8)>,
+        uptime_secs: Option<i64>,
     ) -> Result<NmPeer> {
         let proxy = Proxy::new(&self.conn, NM_SERVICE, path.as_str(), NM_PEER_IFACE).await?;
+        let last_seen: i32 = proxy.get_property("LastSeen").await.unwrap_or(-1);
+        if !is_peer_fresh(last_seen, uptime_secs, PEER_STALE_SECS) {
+            bail!("Peer {} is stale (last_seen={last_seen})", path.as_str());
+        }
         let name: String = proxy.get_property("Name").await.unwrap_or_default();
         let hw: String = proxy.get_property("HwAddress").await.unwrap_or_default();
         let strength: u8 = proxy.get_property("Strength").await.unwrap_or(0);
@@ -373,20 +396,20 @@ impl NmP2pClient {
         tx: mpsc::UnboundedSender<Vec<SinkInfo>>,
         mut stop_rx: tokio::sync::oneshot::Receiver<()>,
     ) {
-        let mut last: Vec<SinkInfo> = Vec::new();
+        let mut last: Option<Vec<SinkInfo>> = None;
         let mut ticks: u32 = 0;
         loop {
             tokio::select! {
                 _ = &mut stop_rx => break,
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {
                     ticks = ticks.wrapping_add(1);
-                    if ticks % 10 == 0 {
+                    if ticks.is_multiple_of(10) {
                         let _ = self.start_find().await;
                     }
                     if let Ok(peers) = self.list_peers().await {
                         let infos: Vec<SinkInfo> = peers.into_iter().map(|p| p.info).collect();
-                        if infos != last {
-                            last = infos.clone();
+                        if last.as_ref() != Some(&infos) {
+                            last = Some(infos.clone());
                             if tx.send(infos).is_err() {
                                 break;
                             }
@@ -401,6 +424,14 @@ impl NmP2pClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filters_stale_p2p_peers() {
+        assert!(is_peer_fresh(950, Some(1000), 60));
+        assert!(!is_peer_fresh(900, Some(1000), 60));
+        assert!(is_peer_fresh(-1, Some(1000), 60));
+        assert!(is_peer_fresh(900, None, 60));
+    }
 
     #[test]
     fn maps_wps_config_methods_to_pairing_mode() {

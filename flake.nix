@@ -211,6 +211,18 @@
               };
             };
 
+            systemd.user.services.karstend = {
+              description = "karsten wireless display daemon";
+              after = [ "graphical-session.target" ];
+              partOf = [ "graphical-session.target" ];
+              wantedBy = [ "graphical-session.target" ];
+              serviceConfig = {
+                ExecStart = "${cfg.package}/bin/karstend";
+                Restart = "on-failure";
+                RestartSec = 2;
+              };
+            };
+
             networking.firewall = {
               allowedTCPPorts = [
                 7236

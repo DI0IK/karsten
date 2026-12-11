@@ -184,12 +184,10 @@ impl SinkBackend for MsMiceBackend {
         let mut ack = [0u8; 256];
         if let Ok(Ok(n)) =
             tokio::time::timeout(std::time::Duration::from_millis(500), tcp.read(&mut ack)).await
-        {
-            if n >= 4 && ack[3] == CMD_STOP_PROJECTION {
+            && n >= 4 && ack[3] == CMD_STOP_PROJECTION {
                 rtsp_fut.abort();
                 bail!("MS-MICE receiver rejected projection (PIN may be required)");
             }
-        }
 
         info!("MS-MICE SOURCE_READY sent to {ip}:{port}, waiting for RTSP");
         *self.control_stream.lock().await = Some(tcp);

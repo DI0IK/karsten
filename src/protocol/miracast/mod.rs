@@ -13,6 +13,22 @@ use crate::types::{SinkInfo, SinkProtocol};
 
 use self::nm_p2p::NmP2pClient;
 
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<T>> {
+        self.0.take()
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
 pub struct MiracastBackend {
     nm: Arc<NmP2pClient>,
     active_conn: Mutex<Option<OwnedObjectPath>>,
@@ -93,19 +109,14 @@ impl SinkBackend for MiracastBackend {
         let audio = params.audio;
         let touch = params.touch;
         let crop = params.crop;
-        let rtsp_fut = tokio::spawn(async move {
+        let mut rtsp_guard = AbortOnDrop(Some(tokio::spawn(async move {
             rtsp::accept_and_negotiate(audio, touch, crop, rtsp_events).await
-        });
+        })));
 
-        let ac_path = match self.nm.connect_p2p(sink_id, params.pin).await {
-            Ok(p) => p,
-            Err(e) => {
-                rtsp_fut.abort();
-                return Err(e);
-            }
-        };
+        let ac_path = self.nm.connect_p2p(sink_id, params.pin).await?;
         *self.active_conn.lock().await = Some(ac_path);
 
+        let rtsp_fut = rtsp_guard.take().expect("rtsp task present");
         let (session, ctrl_rx, teardown_tx) = rtsp_fut.await??;
         *self.teardown_tx.lock().await = Some(teardown_tx);
         Ok((

@@ -86,6 +86,7 @@ pub fn fit_aspect_even(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, 
     (w, h, off_x, off_y)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_encode_loop(
     latest_frame: SharedFrame,
     audio_buf: Option<SharedAudioBuffer>,
@@ -169,6 +170,7 @@ struct SwsState {
     ctx: SwsContext,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_loop_inner(
     latest_frame: SharedFrame,
     audio_buf: Option<SharedAudioBuffer>,
@@ -727,8 +729,10 @@ fn wrap_aac_adts(raw_aac: &[u8]) -> Vec<u8> {
     out
 }
 
+pub(crate) type SpsPps = (Vec<u8>, Vec<u8>);
+
 /// Convert H.264 Annex-B byte stream into 4-byte length-prefixed AVCC NALUs and extract (SPS, PPS).
-pub(crate) fn annex_b_to_avcc(annex_b: &[u8]) -> (Vec<u8>, Option<(Vec<u8>, Vec<u8>)>) {
+pub(crate) fn annex_b_to_avcc(annex_b: &[u8]) -> (Vec<u8>, Option<SpsPps>) {
     let mut nalus = Vec::new();
     let mut i = 0;
     while i < annex_b.len() {

@@ -63,7 +63,7 @@ pub fn decode_tlv8(data: &[u8]) -> Result<Vec<(u8, Vec<u8>)>> {
     Ok(res)
 }
 
-pub fn tlv_find<'a>(tlvs: &'a [(u8, Vec<u8>)], tag: u8) -> Option<&'a [u8]> {
+pub fn tlv_find(tlvs: &[(u8, Vec<u8>)], tag: u8) -> Option<&[u8]> {
     tlvs.iter().find(|(t, _)| *t == tag).map(|(_, v)| v.as_slice())
 }
 

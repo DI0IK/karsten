@@ -1,11 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
+
+const MDNS_REQUERY_INTERVAL: Duration = Duration::from_secs(45);
+const MDNS_STALE_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredService {
@@ -57,6 +61,7 @@ fn from_service_info(info: &ResolvedService) -> DiscoveredService {
 #[derive(Clone)]
 pub struct MdnsRegistry {
     daemon: Arc<ServiceDaemon>,
+    active_types: Arc<Mutex<HashSet<&'static str>>>,
 }
 
 impl MdnsRegistry {
@@ -64,38 +69,100 @@ impl MdnsRegistry {
         let daemon = ServiceDaemon::new().context("Failed to start mDNS-SD daemon")?;
         Ok(Self {
             daemon: Arc::new(daemon),
+            active_types: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
     /// Browse `service_type` (e.g. `"_googlecast._tcp.local."`) and send full snapshots
-    /// whenever services are resolved or removed.
+    /// whenever services are resolved, removed, or expire due to staleness.
     pub fn browse(
         &self,
         service_type: &'static str,
         store: Arc<Mutex<HashMap<String, DiscoveredService>>>,
         on_change: mpsc::UnboundedSender<Vec<DiscoveredService>>,
     ) -> Result<()> {
-        let rx = self
+        {
+            let mut active = self.active_types.lock().unwrap();
+            if !active.insert(service_type) {
+                debug!("mDNS browser already active for {service_type}; skipping duplicate");
+                return Ok(());
+            }
+        }
+
+        let mut rx = self
             .daemon
             .browse(service_type)
             .with_context(|| format!("Failed to browse mDNS {service_type}"))?;
 
+        let daemon = Arc::clone(&self.daemon);
+        let active_types = Arc::clone(&self.active_types);
         tokio::task::spawn_blocking(move || {
-            while let Ok(event) = rx.recv() {
-                let changed = match event {
-                    ServiceEvent::ServiceResolved(info) => {
-                        let svc = from_service_info(&info);
-                        debug!("mDNS resolved {service_type}: {} @ {:?}:{}", svc.fullname, svc.addresses, svc.port);
-                        let mut map = store.lock().unwrap();
-                        map.insert(svc.fullname.clone(), svc);
-                        true
+            let mut last_seen: HashMap<String, Instant> = HashMap::new();
+            let mut last_requery = Instant::now();
+
+            loop {
+                let mut changed = false;
+                match rx.recv_timeout(Duration::from_secs(15)) {
+                    Ok(event) => match event {
+                        ServiceEvent::ServiceFound(_, fullname) => {
+                            last_seen.insert(fullname, Instant::now());
+                        }
+                        ServiceEvent::ServiceResolved(info) => {
+                            let svc = from_service_info(&info);
+                            debug!(
+                                "mDNS resolved {service_type}: {} @ {:?}:{}",
+                                svc.fullname, svc.addresses, svc.port
+                            );
+                            last_seen.insert(svc.fullname.clone(), Instant::now());
+                            let mut map = store.lock().unwrap();
+                            map.insert(svc.fullname.clone(), svc);
+                            changed = true;
+                        }
+                        ServiceEvent::ServiceRemoved(_, fullname) => {
+                            last_seen.remove(&fullname);
+                            let mut map = store.lock().unwrap();
+                            changed = map.remove(&fullname).is_some();
+                        }
+                        _ => {}
+                    },
+                    Err(mdns_sd::RecvTimeoutError::Timeout) => {}
+                    Err(mdns_sd::RecvTimeoutError::Disconnected) => break,
+                }
+
+                // Periodically re-query mDNS so devices that powered off without a goodbye
+                // packet don't stay in the list forever.
+                if last_requery.elapsed() >= MDNS_REQUERY_INTERVAL {
+                    last_requery = Instant::now();
+                    let _ = daemon.stop_browse(service_type);
+                    match daemon.browse(service_type) {
+                        Ok(new_rx) => rx = new_rx,
+                        Err(e) => {
+                            warn!("mDNS re-browse failed for {service_type}: {e}");
+                            break;
+                        }
                     }
-                    ServiceEvent::ServiceRemoved(_, fullname) => {
-                        let mut map = store.lock().unwrap();
-                        map.remove(&fullname).is_some()
+                }
+
+                // Prune any service not seen within MDNS_STALE_TIMEOUT
+                let now = Instant::now();
+                {
+                    let mut map = store.lock().unwrap();
+                    let before = map.len();
+                    map.retain(|k, _| {
+                        let fresh = last_seen
+                            .get(k)
+                            .map(|t| now.duration_since(*t) <= MDNS_STALE_TIMEOUT)
+                            .unwrap_or(false);
+                        if !fresh {
+                            last_seen.remove(k);
+                        }
+                        fresh
+                    });
+                    if map.len() != before {
+                        changed = true;
                     }
-                    _ => false,
-                };
+                }
+
                 if changed {
                     let snapshot: Vec<DiscoveredService> =
                         store.lock().unwrap().values().cloned().collect();
@@ -104,6 +171,7 @@ impl MdnsRegistry {
                     }
                 }
             }
+            active_types.lock().unwrap().remove(service_type);
             warn!("mDNS browser loop ended for {service_type}");
         });
 
