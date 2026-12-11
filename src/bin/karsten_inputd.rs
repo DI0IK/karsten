@@ -54,20 +54,53 @@ fn bind_or_systemd_socket() -> Result<UnixListener> {
     Ok(listener)
 }
 
-/// Verify via SO_PEERCRED that the connecting process executable is `karstend`.
+fn is_karstend_name(name: &str) -> bool {
+    name.starts_with("karstend") || name.starts_with(".karstend-wrap")
+}
+
+/// Verify via SO_PEERCRED that the connecting process is `karstend`.
 fn verify_peer_is_karstend(stream: &UnixStream) -> Result<()> {
     let cred = stream.peer_cred().context("Failed to read SO_PEERCRED")?;
     let pid = cred.pid().ok_or_else(|| anyhow::anyhow!("No peer PID"))?;
-    let exe_path = std::fs::read_link(format!("/proc/{pid}/exe"))
-        .with_context(|| format!("Failed to read /proc/{pid}/exe"))?;
-    let name = exe_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
-    if !name.starts_with("karstend") {
-        bail!("Peer PID {pid} executable '{name}' is not karstend");
+
+    match std::fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(exe_path) => {
+            let name = exe_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !is_karstend_name(name) {
+                bail!("Peer PID {pid} executable '{name}' is not karstend");
+            }
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Unprivileged karsten-input user cannot read /proc/<pid>/exe of another user
+            // without CAP_SYS_PTRACE; fall back to world-readable cmdline / comm.
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("Failed to read /proc/{pid}/exe"));
+        }
     }
-    Ok(())
+
+    if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+        let argv0 = cmdline.split(|&b| b == 0).next().unwrap_or(&[]);
+        if let Some(arg0_str) = std::str::from_utf8(argv0).ok().filter(|s| !s.is_empty()) {
+            let name = std::path::Path::new(arg0_str)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if is_karstend_name(name) {
+                return Ok(());
+            }
+        }
+    }
+
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .with_context(|| format!("Failed to read /proc/{pid}/comm"))?;
+    let trimmed = comm.trim();
+    if is_karstend_name(trimmed) {
+        return Ok(());
+    }
+
+    bail!("Peer PID {pid} ('{trimmed}') is not karstend");
 }
 
 fn build_touchscreen(width: i32, height: i32) -> Result<VirtualDevice> {
@@ -160,4 +193,18 @@ async fn handle_client(stream: UnixStream) -> Result<()> {
 
     info!("UIBC client disconnected, destroying virtual touchscreen");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_karstend_name;
+
+    #[test]
+    fn recognizes_unwrapped_and_nix_wrapped_karstend() {
+        assert!(is_karstend_name("karstend"));
+        assert!(is_karstend_name(".karstend-wrapped"));
+        assert!(is_karstend_name(".karstend-wrapp"));
+        assert!(!is_karstend_name("bash"));
+        assert!(!is_karstend_name("karsten"));
+    }
 }
