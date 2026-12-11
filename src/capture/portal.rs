@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, bail};
 use ashpd::desktop::PersistMode;
-use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
+use ashpd::desktop::screencast::{
+    CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
+    StartCastOptions,
+};
 use std::os::fd::OwnedFd;
 
 pub struct PortalStream {
@@ -16,30 +19,29 @@ pub async fn open_portal_screencast(allow_windows: bool) -> Result<PortalStream>
         .context("Failed to connect to org.freedesktop.portal.ScreenCast")?;
 
     let session = proxy
-        .create_session()
+        .create_session(Default::default())
         .await
         .context("Failed to create portal ScreenCast session")?;
 
     let sources = if allow_windows {
-        SourceType::Monitor | SourceType::Window
+        SourceType::MONITOR | SourceType::WINDOW
     } else {
-        SourceType::Monitor.into()
+        SourceType::MONITOR
     };
 
+    let opts = SelectSourcesOptions::default()
+        .set_cursor_mode(CursorMode::EMBEDDED)
+        .set_sources(sources)
+        .set_multiple(false)
+        .set_persist_mode(PersistMode::DoNot);
+
     proxy
-        .select_sources(
-            &session,
-            CursorMode::Embedded,
-            sources,
-            false,
-            None,
-            PersistMode::DoNot,
-        )
+        .select_sources(&session, opts)
         .await
         .context("Failed to select ScreenCast sources")?;
 
     let response = proxy
-        .start(&session, None)
+        .start(&session, None, StartCastOptions::default())
         .await
         .context("Failed to start ScreenCast session")?
         .response()
@@ -51,7 +53,7 @@ pub async fn open_portal_screencast(allow_windows: bool) -> Result<PortalStream>
         .context("Portal ScreenCast returned no streams")?;
     let node_id = stream.pipe_wire_node_id();
     let fd = proxy
-        .open_pipe_wire_remote(&session)
+        .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
         .await
         .context("Failed to open PipeWire remote FD")?;
 

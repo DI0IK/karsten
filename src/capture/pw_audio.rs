@@ -73,9 +73,9 @@ fn run_pw_audio_loop(
 ) -> Result<()> {
     pw::init();
 
-    let mainloop = pw::main_loop::MainLoop::new(None).context("PipeWire audio MainLoop failed")?;
-    let context = pw::context::Context::new(&mainloop).context("PipeWire audio Context failed")?;
-    let core = context.connect(None).context("PipeWire audio connect failed")?;
+    let mainloop = pw::main_loop::MainLoopRc::new(None).context("PipeWire audio MainLoop failed")?;
+    let context = pw::context::ContextRc::new(&mainloop, None).context("PipeWire audio Context failed")?;
+    let core = context.connect_rc(None).context("PipeWire audio connect failed")?;
 
     let props = pw::properties::properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
@@ -84,7 +84,7 @@ fn run_pw_audio_loop(
         *pw::keys::STREAM_CAPTURE_SINK => "true",
     };
 
-    let stream = pw::stream::Stream::new(&core, "karsten-audio-capture", props)
+    let stream = pw::stream::StreamRc::new(core, "karsten-audio-capture", props)
         .context("Failed to create PipeWire audio stream")?;
 
     let mainloop_weak = mainloop.downgrade();

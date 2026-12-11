@@ -1,8 +1,8 @@
 use std::os::unix::net::UnixListener as StdUnixListener;
 
 use anyhow::{Context, Result, bail};
-use evdev::uinput::{VirtualDevice, VirtualDeviceBuilder};
-use evdev::{AbsInfo, AbsoluteAxisType, AttributeSet, EventType, InputEvent, Key, UinputAbsSetup};
+use evdev::uinput::VirtualDevice;
+use evdev::{AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent, KeyCode, UinputAbsSetup};
 use karsten::input::{TouchCommand, inputd_socket_path};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -71,27 +71,27 @@ fn verify_peer_is_karstend(stream: &UnixStream) -> Result<()> {
 }
 
 fn build_touchscreen(width: i32, height: i32) -> Result<VirtualDevice> {
-    let mut keys = AttributeSet::<Key>::new();
-    keys.insert(Key::BTN_TOUCH);
+    let mut keys = AttributeSet::<KeyCode>::new();
+    keys.insert(KeyCode::BTN_TOUCH);
 
     let x_setup = UinputAbsSetup::new(
-        AbsoluteAxisType::ABS_MT_POSITION_X,
+        AbsoluteAxisCode::ABS_MT_POSITION_X,
         AbsInfo::new(0, 0, width.max(1), 0, 0, 1),
     );
     let y_setup = UinputAbsSetup::new(
-        AbsoluteAxisType::ABS_MT_POSITION_Y,
+        AbsoluteAxisCode::ABS_MT_POSITION_Y,
         AbsInfo::new(0, 0, height.max(1), 0, 0, 1),
     );
     let slot_setup = UinputAbsSetup::new(
-        AbsoluteAxisType::ABS_MT_SLOT,
+        AbsoluteAxisCode::ABS_MT_SLOT,
         AbsInfo::new(0, 0, 9, 0, 0, 0),
     );
     let track_setup = UinputAbsSetup::new(
-        AbsoluteAxisType::ABS_MT_TRACKING_ID,
+        AbsoluteAxisCode::ABS_MT_TRACKING_ID,
         AbsInfo::new(0, 0, 65535, 0, 0, 0),
     );
 
-    let dev = VirtualDeviceBuilder::new()?
+    let dev = VirtualDevice::builder()?
         .name("karsten-uibc-touch")
         .with_keys(&keys)?
         .with_absolute_axis(&slot_setup)?
@@ -121,11 +121,11 @@ async fn handle_client(stream: UnixStream) -> Result<()> {
             TouchCommand::TouchDown { slot, x, y } => {
                 if let Some(d) = dev.as_mut() {
                     let evs = [
-                        InputEvent::new(EventType::ABSOLUTE, AbsoluteAxisType::ABS_MT_SLOT.0, slot as i32),
-                        InputEvent::new(EventType::ABSOLUTE, AbsoluteAxisType::ABS_MT_TRACKING_ID.0, slot as i32 + 1),
-                        InputEvent::new(EventType::ABSOLUTE, AbsoluteAxisType::ABS_MT_POSITION_X.0, x),
-                        InputEvent::new(EventType::ABSOLUTE, AbsoluteAxisType::ABS_MT_POSITION_Y.0, y),
-                        InputEvent::new(EventType::KEY, Key::BTN_TOUCH.0, 1),
+                        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_MT_SLOT.0, slot as i32),
+                        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_MT_TRACKING_ID.0, slot as i32 + 1),
+                        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_MT_POSITION_X.0, x),
+                        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_MT_POSITION_Y.0, y),
+                        InputEvent::new(EventType::KEY.0, KeyCode::BTN_TOUCH.0, 1),
                     ];
                     d.emit(&evs)?;
                 }
@@ -133,9 +133,9 @@ async fn handle_client(stream: UnixStream) -> Result<()> {
             TouchCommand::TouchMove { slot, x, y } => {
                 if let Some(d) = dev.as_mut() {
                     let evs = [
-                        InputEvent::new(EventType::ABSOLUTE, AbsoluteAxisType::ABS_MT_SLOT.0, slot as i32),
-                        InputEvent::new(EventType::ABSOLUTE, AbsoluteAxisType::ABS_MT_POSITION_X.0, x),
-                        InputEvent::new(EventType::ABSOLUTE, AbsoluteAxisType::ABS_MT_POSITION_Y.0, y),
+                        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_MT_SLOT.0, slot as i32),
+                        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_MT_POSITION_X.0, x),
+                        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_MT_POSITION_Y.0, y),
                     ];
                     d.emit(&evs)?;
                 }
@@ -143,16 +143,16 @@ async fn handle_client(stream: UnixStream) -> Result<()> {
             TouchCommand::TouchUp { slot } => {
                 if let Some(d) = dev.as_mut() {
                     let evs = [
-                        InputEvent::new(EventType::ABSOLUTE, AbsoluteAxisType::ABS_MT_SLOT.0, slot as i32),
-                        InputEvent::new(EventType::ABSOLUTE, AbsoluteAxisType::ABS_MT_TRACKING_ID.0, -1),
-                        InputEvent::new(EventType::KEY, Key::BTN_TOUCH.0, 0),
+                        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_MT_SLOT.0, slot as i32),
+                        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_MT_TRACKING_ID.0, -1),
+                        InputEvent::new(EventType::KEY.0, KeyCode::BTN_TOUCH.0, 0),
                     ];
                     d.emit(&evs)?;
                 }
             }
             TouchCommand::Sync => {
                 if let Some(d) = dev.as_mut() {
-                    d.emit(&[InputEvent::new(EventType::SYNCHRONIZATION, 0, 0)])?;
+                    d.emit(&[InputEvent::new(EventType::SYNCHRONIZATION.0, 0, 0)])?;
                 }
             }
         }

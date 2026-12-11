@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::{Mutex, mpsc, oneshot};
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 use crate::protocol::{BackendEvent, ConnectParams, MediaControl, MediaTarget, SinkBackend};
 use crate::types::{SinkInfo, SinkProtocol};

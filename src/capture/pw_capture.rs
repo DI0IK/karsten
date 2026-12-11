@@ -95,12 +95,12 @@ fn run_pipewire_loop(
     frame_out: SharedFrame,
     quit_rx: pw::channel::Receiver<()>,
 ) -> Result<()> {
-    let mainloop = pw::main_loop::MainLoop::new(None)
+    let mainloop = pw::main_loop::MainLoopRc::new(None)
         .map_err(|e| anyhow!("Failed to create PipeWire MainLoop: {e:?}"))?;
-    let context = pw::context::Context::new(&mainloop)
+    let context = pw::context::ContextRc::new(&mainloop, None)
         .map_err(|e| anyhow!("Failed to create PipeWire Context: {e:?}"))?;
     let core = context
-        .connect_fd(pipewire_fd, None)
+        .connect_fd_rc(pipewire_fd, None)
         .map_err(|e| anyhow!("Failed to connect PipeWire core FD: {e:?}"))?;
 
     let mainloop_quit = mainloop.clone();
@@ -108,8 +108,8 @@ fn run_pipewire_loop(
         mainloop_quit.quit();
     });
 
-    let stream = pw::stream::Stream::new(
-        &core,
+    let stream = pw::stream::StreamRc::new(
+        core,
         "karsten-capture",
         properties! {
             *pw::keys::MEDIA_TYPE => "Video",

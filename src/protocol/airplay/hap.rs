@@ -4,7 +4,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use hkdf::Hkdf;
 use num_bigint::BigUint;
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha512};
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
@@ -116,7 +116,7 @@ pub fn srp_client_step(
     let k = BigUint::from_bytes_be(&h_k.finalize());
 
     let mut a_bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut a_bytes);
+    rand::rng().fill_bytes(&mut a_bytes);
     let a = BigUint::from_bytes_be(&a_bytes);
     let big_a = g.modpow(&a, &n);
     let big_a_bytes = pad_384(&big_a.to_bytes_be()).to_vec();
@@ -190,9 +190,11 @@ pub fn hkdf_sha512_32(ikm: &[u8], salt: &[u8], info: &[u8]) -> Result<[u8; 32]> 
 /// Encrypt a HAP TLV payload with ChaCha20-Poly1305 using a 64-bit nonce suffix.
 pub fn hap_encrypt(key: &[u8; 32], nonce_str: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     let cipher = ChaCha20Poly1305::new(key.into());
+    let nonce = Nonce::try_from(&nonce_str[..])
+        .map_err(|_| anyhow::anyhow!("Invalid HAP nonce"))?;
     cipher
         .encrypt(
-            Nonce::from_slice(nonce_str),
+            &nonce,
             Payload {
                 msg: plaintext,
                 aad,
@@ -203,9 +205,11 @@ pub fn hap_encrypt(key: &[u8; 32], nonce_str: &[u8; 12], aad: &[u8], plaintext: 
 
 pub fn hap_decrypt(key: &[u8; 32], nonce_str: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
     let cipher = ChaCha20Poly1305::new(key.into());
+    let nonce = Nonce::try_from(&nonce_str[..])
+        .map_err(|_| anyhow::anyhow!("Invalid HAP nonce"))?;
     cipher
         .decrypt(
-            Nonce::from_slice(nonce_str),
+            &nonce,
             Payload {
                 msg: ciphertext,
                 aad,
@@ -216,10 +220,12 @@ pub fn hap_decrypt(key: &[u8; 32], nonce_str: &[u8; 12], aad: &[u8], ciphertext:
 
 /// Build an ephemeral X25519 + Ed25519 `/pair-verify` M1 & M3 helper.
 pub fn new_verify_keys() -> (EphemeralSecret, PublicKey, SigningKey) {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let eph_sk = EphemeralSecret::random_from_rng(&mut rng);
     let eph_pk = PublicKey::from(&eph_sk);
-    let id_sk = SigningKey::generate(&mut rng);
+    let mut sk_bytes = [0u8; 32];
+    rng.fill_bytes(&mut sk_bytes);
+    let id_sk = SigningKey::from_bytes(&sk_bytes);
     (eph_sk, eph_pk, id_sk)
 }
 

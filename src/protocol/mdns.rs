@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
@@ -31,7 +31,7 @@ impl DiscoveredService {
     }
 }
 
-fn from_service_info(info: &ServiceInfo) -> DiscoveredService {
+fn from_service_info(info: &ResolvedService) -> DiscoveredService {
     let mut txt = HashMap::new();
     for prop in info.get_properties().iter() {
         txt.insert(prop.key().to_string(), prop.val_str().to_string());
@@ -42,7 +42,7 @@ fn from_service_info(info: &ServiceInfo) -> DiscoveredService {
         .next()
         .unwrap_or(&fullname)
         .to_string();
-    let addresses = info.get_addresses().iter().copied().collect();
+    let addresses = info.get_addresses().iter().map(|s| s.to_ip_addr()).collect();
     DiscoveredService {
         fullname,
         instance_name,
@@ -94,7 +94,7 @@ impl MdnsRegistry {
                         let mut map = store.lock().unwrap();
                         map.remove(&fullname).is_some()
                     }
-                    ServiceEvent::SearchStarted(_) | ServiceEvent::SearchStopped(_) | ServiceEvent::ServiceFound(_, _) => false,
+                    _ => false,
                 };
                 if changed {
                     let snapshot: Vec<DiscoveredService> =

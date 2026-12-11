@@ -5,8 +5,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use zbus::proxy::{Builder as ProxyBuilder, CacheProperties};
-use zbus::zvariant::{OwnedObjectPath, Value};
-use zbus::{Connection, Proxy};
+use zbus::{Connection, OwnedObjectPath, Proxy, Variant as Value};
 
 use crate::types::{PairingMode, SinkInfo, SinkProtocol};
 
@@ -102,9 +101,9 @@ impl NmP2pClient {
         iface: &'a str,
     ) -> Result<Proxy<'a>> {
         Ok(ProxyBuilder::<Proxy<'_>>::new(&self.conn)
-            .destination(WPA_SERVICE)?
-            .path(path)?
-            .interface(iface)?
+            .destination(WPA_SERVICE)
+            .path(path)
+            .interface(iface)
             .cache_properties(CacheProperties::No)
             .build()
             .await?)
@@ -268,7 +267,7 @@ impl NmP2pClient {
         opts.insert("bind-activation", Value::from("dbus-client"));
 
         // nm-p2p-fix.patch intentionally returns failure after sending ProvisionDiscoveryRequest
-        let res: zbus::Result<(OwnedObjectPath, OwnedObjectPath, HashMap<String, zbus::zvariant::OwnedValue>)> = nm
+        let res: zbus::Result<(OwnedObjectPath, OwnedObjectPath, HashMap<String, zbus::OwnedVariant>)> = nm
             .call(
                 "AddAndActivateConnection2",
                 &(con, dev_path, peer.path, opts),
@@ -312,7 +311,7 @@ impl NmP2pClient {
         let (_settings_path, ac_path, _result): (
             OwnedObjectPath,
             OwnedObjectPath,
-            HashMap<String, zbus::zvariant::OwnedValue>,
+            HashMap<String, zbus::OwnedVariant>,
         ) = nm
             .call(
                 "AddAndActivateConnection2",
