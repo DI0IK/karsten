@@ -31,6 +31,7 @@
             cargoLock.lockFile = ./Cargo.lock;
 
             nativeBuildInputs = with pkgs; [
+              cmake
               pkg-config
               makeWrapper
               rustPlatform.bindgenHook
@@ -41,6 +42,14 @@
               pipewire
               libva
             ];
+
+            preBuild = ''
+              unset AWS_LC_SYS_USE_SYSTEM
+            '';
+
+            preCheck = ''
+              unset AWS_LC_SYS_USE_SYSTEM
+            '';
 
             postInstall = ''
               for bin in karsten karstend; do
