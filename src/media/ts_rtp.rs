@@ -7,12 +7,14 @@ const TS_SYNC_BYTE: u8 = 0x47;
 const PAT_PID: u16 = 0x0000;
 const PMT_PID: u16 = 0x0100;
 const VIDEO_PID: u16 = 0x1011;
+const AUDIO_PID: u16 = 0x1012;
 const STREAM_TYPE_H264: u8 = 0x1B;
+const STREAM_TYPE_AAC: u8 = 0x0F;
 const MAX_TS_PER_RTP: usize = 7; // 7 * 188 = 1316 bytes (+ 12B RTP = 1328B < MTU)
 const RTP_PT_MP2T: u8 = 33;
 
-/// Zero-buffer MPEG-TS + RTP (PT=33) packetizer for Miracast (WFD).
-/// Flushes every encoded H.264 access unit immediately as 1328-byte UDP datagrams.
+/// Zero-buffer MPEG-TS + RTP (PT=33) packetizer for Miracast (WFD) & MS-MICE.
+/// Flushes every encoded H.264 access unit / AAC frame immediately as 1328-byte UDP datagrams.
 pub struct TsRtpSender {
     socket: UdpSocket,
     ssrc: u32,
@@ -20,11 +22,13 @@ pub struct TsRtpSender {
     cc_pat: u8,
     cc_pmt: u8,
     cc_video: u8,
+    cc_audio: u8,
+    audio_enabled: bool,
     frames_since_psi: u32,
 }
 
 impl TsRtpSender {
-    pub fn connect(peer_ip: &str, rtp_port: u16) -> Result<Self> {
+    pub fn connect(peer_ip: &str, rtp_port: u16, audio_enabled: bool) -> Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.connect((peer_ip, rtp_port))?;
         Ok(Self {
@@ -34,6 +38,8 @@ impl TsRtpSender {
             cc_pat: 0,
             cc_pmt: 0,
             cc_video: 0,
+            cc_audio: 0,
+            audio_enabled,
             frames_since_psi: 0,
         })
     }
@@ -177,6 +183,56 @@ impl TsRtpSender {
         pkt
     }
 
+    /// Packetize one ADTS-framed AAC audio access unit and send over RTP/UDP.
+    pub fn send_aac_adts_frame(&mut self, adts_frame: &[u8], pts_90k: u64) -> Result<()> {
+        if !self.audio_enabled || adts_frame.is_empty() {
+            return Ok(());
+        }
+        let mut rtp_batch = Vec::with_capacity(MAX_TS_PER_RTP * TS_PACKET_SIZE);
+        let pes_hdr = encode_pes_header_with_id(0xC0, pts_90k);
+        let mut payload_iter = ByteChain::new(&pes_hdr, &[], adts_frame);
+        let mut first = true;
+
+        while payload_iter.remaining() > 0 {
+            let mut pkt = [0xFFu8; TS_PACKET_SIZE];
+            pkt[0] = TS_SYNC_BYTE;
+            let pusi = if first { 0x40 } else { 0x00 };
+            pkt[1] = pusi | ((AUDIO_PID >> 8) as u8 & 0x1F);
+            pkt[2] = (AUDIO_PID & 0xFF) as u8;
+            let cc = self.cc_audio & 0x0F;
+            self.cc_audio = (self.cc_audio + 1) & 0x0F;
+
+            let avail = TS_PACKET_SIZE - 4;
+            let rem = payload_iter.remaining();
+            if rem < avail {
+                let stuff = avail - rem;
+                pkt[3] = 0x30 | cc;
+                if stuff == 1 {
+                    pkt[4] = 0;
+                    payload_iter.read(&mut pkt[5..]);
+                } else {
+                    pkt[4] = (stuff - 1) as u8;
+                    pkt[5] = 0x00;
+                    for b in &mut pkt[6..(4 + stuff)] {
+                        *b = 0xFF;
+                    }
+                    payload_iter.read(&mut pkt[(4 + stuff)..]);
+                }
+            } else {
+                pkt[3] = 0x10 | cc;
+                payload_iter.read(&mut pkt[4..]);
+            }
+
+            first = false;
+            self.push_ts_packet(&mut rtp_batch, &pkt, pts_90k as u32)?;
+        }
+
+        if !rtp_batch.is_empty() {
+            self.flush_rtp(&mut rtp_batch, pts_90k as u32)?;
+        }
+        Ok(())
+    }
+
     fn build_pmt(&mut self) -> [u8; TS_PACKET_SIZE] {
         let mut pkt = [0xFFu8; TS_PACKET_SIZE];
         pkt[0] = TS_SYNC_BYTE;
@@ -188,9 +244,9 @@ impl TsRtpSender {
 
         let sec = &mut pkt[5..];
         sec[0] = 0x02; // table_id = PMT
-        // section_length = 18 (9 header + 5 ES + 4 CRC)
+        let section_len: u8 = if self.audio_enabled { 23 } else { 18 };
         sec[1] = 0xB0;
-        sec[2] = 18;
+        sec[2] = section_len;
         sec[3] = 0x00; // program_number = 1
         sec[4] = 0x01;
         sec[5] = 0xC1; // version 0, current_next = 1
@@ -206,8 +262,18 @@ impl TsRtpSender {
         sec[14] = (VIDEO_PID & 0xFF) as u8;
         sec[15] = 0xF0; // ES_info_length = 0
         sec[16] = 0x00;
-        let crc = mpeg_crc32(&sec[..17]);
-        sec[17..21].copy_from_slice(&crc.to_be_bytes());
+        let crc_end = if self.audio_enabled {
+            sec[17] = STREAM_TYPE_AAC;
+            sec[18] = 0xE0 | ((AUDIO_PID >> 8) as u8 & 0x1F);
+            sec[19] = (AUDIO_PID & 0xFF) as u8;
+            sec[20] = 0xF0;
+            sec[21] = 0x00;
+            22
+        } else {
+            17
+        };
+        let crc = mpeg_crc32(&sec[..crc_end]);
+        sec[crc_end..crc_end + 4].copy_from_slice(&crc.to_be_bytes());
         pkt
     }
 }
@@ -218,9 +284,13 @@ fn starts_with_aud(data: &[u8]) -> bool {
 }
 
 fn encode_pes_header(pts_90k: u64) -> [u8; 14] {
+    encode_pes_header_with_id(0xE0, pts_90k)
+}
+
+fn encode_pes_header_with_id(stream_id: u8, pts_90k: u64) -> [u8; 14] {
     let mut h = [0u8; 14];
-    h[0..4].copy_from_slice(&[0x00, 0x00, 0x01, 0xE0]);
-    h[4] = 0x00; // unbounded video PES
+    h[0..4].copy_from_slice(&[0x00, 0x00, 0x01, stream_id]);
+    h[4] = 0x00;
     h[5] = 0x00;
     h[6] = 0x80; // MPEG-2 PES
     h[7] = 0x80; // PTS only
@@ -312,7 +382,7 @@ mod tests {
 
     #[test]
     fn pat_and_pmt_have_valid_sync_and_crc() {
-        let mut sender = TsRtpSender::connect("127.0.0.1", 19999).unwrap();
+        let mut sender = TsRtpSender::connect("127.0.0.1", 19999, false).unwrap();
         let pat = sender.build_pat();
         assert_eq!(pat.len(), 188);
         assert_eq!(pat[0], 0x47);
@@ -328,7 +398,7 @@ mod tests {
     fn sends_valid_rtp_mp2t_datagram() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = rx.local_addr().unwrap().port();
-        let mut sender = TsRtpSender::connect("127.0.0.1", port).unwrap();
+        let mut sender = TsRtpSender::connect("127.0.0.1", port, false).unwrap();
 
         let fake_idr = [0x00, 0x00, 0x00, 0x01, 0x65, 0xAA, 0xBB, 0xCC];
         sender.send_h264_access_unit(&fake_idr, 90_000, true).unwrap();

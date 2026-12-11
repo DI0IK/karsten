@@ -112,6 +112,14 @@
 
           config = lib.mkIf cfg.enable {
             users.groups.karsten = { };
+            users.groups.karsten-input = { };
+            users.users.karsten-input = {
+              isSystemUser = true;
+              group = "karsten-input";
+              description = "Privilege-separated uinput touchscreen injector for karsten";
+            };
+
+            boot.kernelModules = [ "uinput" ];
 
             environment.systemPackages = [ cfg.package ];
 
@@ -162,12 +170,43 @@
 
             services.udev.extraRules = lib.mkAfter ''
               ACTION=="add|remove", SUBSYSTEM=="net", KERNEL=="p2p-*", ENV{DEVTYPE}=="wlan", RUN="${lib.getExe' pkgs.coreutils "true"}"
+              KERNEL=="uinput", OWNER="karsten-input", MODE="0600"
             '';
+
+            systemd.sockets.karsten-inputd = {
+              description = "karsten-inputd uinput touchscreen socket";
+              wantedBy = [ "sockets.target" ];
+              socketConfig = {
+                ListenStream = "/run/karsten-inputd.sock";
+                SocketUser = "karsten-input";
+                SocketGroup = "karsten";
+                SocketMode = "0660";
+              };
+            };
+
+            systemd.services.karsten-inputd = {
+              description = "karsten privilege-separated UIBC touchscreen injector";
+              requires = [ "karsten-inputd.socket" ];
+              after = [ "karsten-inputd.socket" ];
+              serviceConfig = {
+                ExecStart = "${cfg.package}/bin/karsten-inputd";
+                User = "karsten-input";
+                Group = "karsten-input";
+                ProtectSystem = "strict";
+                ProtectHome = true;
+                PrivateTmp = true;
+                PrivateNetwork = true;
+                NoNewPrivileges = true;
+                CapabilityBoundingSet = "";
+                RestrictAddressFamilies = [ "AF_UNIX" ];
+              };
+            };
 
             networking.firewall = {
               allowedTCPPorts = [
                 7236
                 7250
+                19001
               ];
               allowedUDPPorts = [
                 5353

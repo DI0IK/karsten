@@ -12,20 +12,36 @@ path = "src/bin/karstend.rs"
 name = "karsten"
 path = "src/bin/karsten.rs"
 
+[[bin]]
+name = "karsten-inputd"
+path = "src/bin/karsten_inputd.rs"
+
 [dependencies]
 anyhow = "1"
 ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
 async-trait = "0.1"
+chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+evdev = "0.12"
 ffmpeg-next = { version = "7", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }
 futures-util = "0.3"
+hkdf = "0.12"
+mdns-sd = "0.13"
+num-bigint = "0.4"
 pipewire = "0.8"
+plist = "1"
+prost = "0.13"
+rand = "0.8"
 ratatui = "0.29"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
+sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = "0.26"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }

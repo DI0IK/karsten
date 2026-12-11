@@ -1,18 +1,33 @@
 use serde::{Deserialize, Serialize};
 
-/// Supported wireless display protocols.
-/// Adding a new protocol (e.g. Chromecast, MsMice) only requires implementing
-/// `protocol::SinkBackend` and registering it in `castd`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Supported wireless display and casting protocols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SinkProtocol {
     MiracastP2p,
+    MsMice,
+    Chromecast,
+    AirPlay,
+}
+
+impl SinkProtocol {
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::MiracastP2p => "Miracast",
+            Self::MsMice => "MS-MICE",
+            Self::Chromecast => "Cast",
+            Self::AirPlay => "AirPlay",
+        }
+    }
 }
 
 impl std::fmt::Display for SinkProtocol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MiracastP2p => write!(f, "Miracast (Wi-Fi Direct)"),
+            Self::MsMice => write!(f, "MS-MICE (LAN)"),
+            Self::Chromecast => write!(f, "Chromecast"),
+            Self::AirPlay => write!(f, "AirPlay"),
         }
     }
 }
@@ -116,13 +131,19 @@ pub struct CropRect {
 pub enum CastState {
     Idle,
     Discovering,
-    ConnectingP2p { sink_name: String },
-    NegotiatingRtsp { sink_name: String, stage: String },
+    Connecting {
+        sink_name: String,
+        protocol: SinkProtocol,
+        stage: String,
+    },
     Streaming {
         sink_name: String,
         sink_id: String,
+        protocol: SinkProtocol,
         mode: CaptureMode,
         audio: bool,
+        #[serde(default)]
+        touch_enabled: bool,
         resolution: String,
         encoder: String,
     },
@@ -134,20 +155,28 @@ impl std::fmt::Display for CastState {
         match self {
             Self::Idle => write!(f, "Idle"),
             Self::Discovering => write!(f, "Discovering displays..."),
-            Self::ConnectingP2p { sink_name } => write!(f, "Connecting Wi-Fi Direct -> {sink_name}"),
-            Self::NegotiatingRtsp { sink_name, stage } => {
-                write!(f, "Negotiating RTSP ({stage}) -> {sink_name}")
-            }
+            Self::Connecting {
+                sink_name,
+                protocol,
+                stage,
+            } => write!(f, "Connecting {} ({stage}) -> {sink_name}", protocol.short_label()),
             Self::Streaming {
                 sink_name,
+                protocol,
                 mode,
                 audio,
+                touch_enabled,
                 resolution,
                 encoder,
                 ..
             } => {
                 let aud = if *audio { "+audio" } else { "video-only" };
-                write!(f, "Streaming to {sink_name} [{mode}, {resolution}, {encoder}, {aud}]")
+                let touch = if *touch_enabled { ", +touch" } else { "" };
+                write!(
+                    f,
+                    "Streaming [{}] to {sink_name} [{mode}, {resolution}, {encoder}, {aud}{touch}]",
+                    protocol.short_label()
+                )
             }
             Self::Error { message } => write!(f, "Error: {message}"),
         }

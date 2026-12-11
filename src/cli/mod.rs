@@ -8,10 +8,13 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use crate::ipc::{Request, Response, socket_path};
-use crate::types::{CaptureMode, PairingMode};
+use crate::types::{CaptureMode, PairingMode, SinkProtocol};
 
 #[derive(Debug, Parser)]
-#[command(name = "karsten", about = "Wireless display TUI & CLI (Miracast / Wi-Fi Direct)")]
+#[command(
+    name = "karsten",
+    about = "Wireless display TUI & CLI (Miracast, MS-MICE, Chromecast, AirPlay)"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -24,21 +27,43 @@ pub enum ModeArg {
     Region,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ProtocolArg {
+    Miracast,
+    MsMice,
+    Chromecast,
+    Airplay,
+}
+
+impl ProtocolArg {
+    fn matches(self, proto: SinkProtocol) -> bool {
+        matches!(
+            (self, proto),
+            (Self::Miracast, SinkProtocol::MiracastP2p)
+                | (Self::MsMice, SinkProtocol::MsMice)
+                | (Self::Chromecast, SinkProtocol::Chromecast)
+                | (Self::Airplay, SinkProtocol::AirPlay)
+        )
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// List discovered wireless displays
+    /// List discovered wireless displays and casting devices
     List {
         #[arg(long)]
         json: bool,
+        #[arg(short, long, value_enum)]
+        protocol: Option<ProtocolArg>,
     },
     /// Request a PIN to be shown on the target display
     RequestPin {
-        /// Display name or MAC address
+        /// Display name or ID/MAC address
         target: String,
     },
     /// Connect and cast to a display
     Connect {
-        /// Display name or MAC address
+        /// Display name or ID/MAC address
         target: String,
         #[arg(short, long)]
         pin: Option<String>,
@@ -55,6 +80,9 @@ pub enum Command {
         fps: u32,
         #[arg(short, long)]
         audio: bool,
+        /// Enable Miracast/MS-MICE UIBC touch receive (requires karsten-inputd)
+        #[arg(long)]
+        touch: bool,
     },
     /// Disconnect active cast session
     Disconnect,
@@ -115,18 +143,27 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
     };
 
     match cmd {
-        Command::List { json } => match send_request(&Request::ListSinks).await? {
+        Command::List { json, protocol } => match send_request(&Request::ListSinks).await? {
             Response::Sinks { sinks } => {
+                let filtered: Vec<_> = sinks
+                    .into_iter()
+                    .filter(|s| protocol.map(|p| p.matches(s.protocol)).unwrap_or(true))
+                    .collect();
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&sinks)?);
-                } else if sinks.is_empty() {
+                    println!("{}", serde_json::to_string_pretty(&filtered)?);
+                } else if filtered.is_empty() {
                     println!("No wireless displays discovered yet.");
                 } else {
-                    for s in sinks {
+                    for s in filtered {
                         let go = if s.is_group_owner { " [GO]" } else { "" };
                         println!(
-                            "{:<26} {:<18} [{}] {}{}",
-                            s.name, s.id, s.pairing_mode, s.protocol, go
+                            "{:<26} {:<22} [{}] {:<10} {}{}",
+                            s.name,
+                            s.id,
+                            s.pairing_mode,
+                            s.protocol.short_label(),
+                            s.protocol,
+                            go
                         );
                     }
                 }
@@ -150,6 +187,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             height,
             fps,
             audio,
+            touch,
         } => {
             let resolved_pin = resolve_connect_pin(&target, pin, pbc).await?;
             let cap_mode = match mode {
@@ -162,6 +200,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 pin: resolved_pin,
                 mode: cap_mode,
                 audio,
+                touch,
             })
             .await?
             {

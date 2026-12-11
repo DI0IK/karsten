@@ -1,6 +1,7 @@
 pub mod capture;
 pub mod cli;
 pub mod daemon;
+pub mod input;
 pub mod ipc;
 pub mod media;
 pub mod protocol;

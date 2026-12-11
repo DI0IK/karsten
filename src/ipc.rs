@@ -25,6 +25,8 @@ pub enum Request {
         pin: Option<String>,
         mode: CaptureMode,
         audio: bool,
+        #[serde(default)]
+        touch: bool,
     },
     Disconnect,
     Status,

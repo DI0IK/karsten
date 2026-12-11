@@ -25,6 +25,7 @@ struct App {
     selected: usize,
     mode_idx: usize,
     audio: bool,
+    touch: bool,
     state: CastState,
     pin_modal: Option<PinModal>,
     notice: Option<String>,
@@ -94,6 +95,7 @@ pub async fn run_tui() -> Result<()> {
         selected: 0,
         mode_idx: 0,
         audio: false,
+        touch: false,
         state: initial_state,
         pin_modal: None,
         notice: None,
@@ -167,6 +169,7 @@ async fn event_loop(
                             app.pin_modal = None;
                             let mode = app.current_mode();
                             let audio = app.audio;
+                            let touch = app.touch;
                             app.notice = Some(format!("Connecting to {}...", sink.name));
                             // Spawn connect so TUI stays responsive
                             let tx = notice_tx.clone();
@@ -176,6 +179,7 @@ async fn event_loop(
                                     pin,
                                     mode,
                                     audio,
+                                    touch,
                                 })
                                 .await
                                 {
@@ -219,6 +223,9 @@ async fn event_loop(
                     KeyCode::Char('a') => {
                         app.audio = !app.audio;
                     }
+                    KeyCode::Char('t') => {
+                        app.touch = !app.touch;
+                    }
                     KeyCode::Char('r') => {
                         if let Some(sink) = app.sinks.get(app.selected).cloned() {
                             app.notice = Some(format!("Requested PIN on {}", sink.name));
@@ -238,6 +245,7 @@ async fn event_loop(
                             if sink.pairing_mode == PairingMode::PbcOnly {
                                 let mode = app.current_mode();
                                 let audio = app.audio;
+                                let touch = app.touch;
                                 app.notice = Some(format!(
                                     "Connecting to {} (Push-Button)...",
                                     sink.name
@@ -249,6 +257,7 @@ async fn event_loop(
                                         pin: None,
                                         mode,
                                         audio,
+                                        touch,
                                     })
                                     .await
                                     {
@@ -292,27 +301,32 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
         .split(f.area());
 
     let mode = app.current_mode();
-    let audio_str = if app.audio { "ON" } else { "OFF (low-latency)" };
+    let audio_str = if app.audio { "ON" } else { "OFF" };
+    let touch_str = if app.touch { "ON" } else { "OFF" };
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
             " karsten ",
             Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!("  Mode: {mode}   Audio: {audio_str}")),
+        Span::raw(format!("  Mode: {mode}   Audio: {audio_str}   Touch (UIBC): {touch_str}")),
     ]))
     .block(Block::default().borders(Borders::ALL).title("Wireless Display"));
     f.render_widget(header, chunks[0]);
 
     let items: Vec<ListItem> = if app.sinks.is_empty() {
-        vec![ListItem::new("  Scanning for Wi-Fi Direct displays...")]
+        vec![ListItem::new("  Scanning for Miracast, MS-MICE, Chromecast, and AirPlay devices...")]
     } else {
         app.sinks
             .iter()
             .map(|s| {
                 let go = if s.is_group_owner { " [GO]" } else { "" };
                 ListItem::new(format!(
-                    "  {:<26} {:<18} [{}] {}{}",
-                    s.name, s.id, s.pairing_mode, s.protocol, go
+                    "  [{:<8}] {:<24} {:<20} [{}]{}",
+                    s.protocol.short_label(),
+                    s.name,
+                    s.id,
+                    s.pairing_mode,
+                    go
                 ))
             })
             .collect()
@@ -337,7 +351,7 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
     f.render_widget(status, chunks[2]);
 
     let help = Paragraph::new(
-        " [↑/↓] Select  [Enter] Connect  [r] Request PIN  [m] Mode  [a] Audio  [d] Disconnect  [q] Quit ",
+        " [↑/↓] Select  [Enter] Connect  [r] PIN  [m] Mode  [a] Audio  [t] Touch  [d] Disconnect  [q] Quit ",
     )
     .block(Block::default().borders(Borders::ALL));
     f.render_widget(help, chunks[3]);

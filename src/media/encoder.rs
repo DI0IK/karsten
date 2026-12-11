@@ -9,11 +9,29 @@ use ffmpeg_next as ffmpeg;
 use ffmpeg::ffi;
 use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling::{Context as SwsContext, Flags as SwsFlags};
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::capture::pw_audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, SharedAudioBuffer};
 use crate::capture::pw_capture::{CapturePixelFormat, RawFrame, SharedFrame};
+use crate::media::fmp4_http::Fmp4Broadcaster;
+use crate::media::fmp4_muxer::Fmp4Muxer;
 use crate::media::ts_rtp::TsRtpSender;
+use crate::protocol::AirPlayFrame;
 use crate::types::CropRect;
+
+pub enum EncodeTarget {
+    RtpUdp {
+        peer_ip: String,
+        rtp_port: u16,
+    },
+    HttpFmp4 {
+        broadcaster: Fmp4Broadcaster,
+    },
+    AirPlayMirror {
+        frame_tx: mpsc::Sender<AirPlayFrame>,
+    },
+}
 
 enum EncoderBackend {
     Vaapi {
@@ -25,8 +43,6 @@ enum EncoderBackend {
         enc: ffmpeg::encoder::Video,
     },
 }
-
-unsafe impl Send for EncoderBackend {}
 
 impl Drop for EncoderBackend {
     fn drop(&mut self) {
@@ -48,11 +64,33 @@ impl Drop for EncoderBackend {
     }
 }
 
+/// Compute `(scaled_w, scaled_h, offset_x, offset_y)` to fit `(src_w, src_h)` inside
+/// `(dst_w, dst_h)` preserving aspect ratio, with even dimensions/offsets for NV12.
+pub fn fit_aspect_even(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, u32, u32, u32) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return (dst_w, dst_h, 0, 0);
+    }
+    let (mut w, mut h) = if (src_w as u64) * (dst_h as u64) >= (dst_w as u64) * (src_h as u64) {
+        let w = dst_w;
+        let h = ((dst_w as u64 * src_h as u64) / src_w as u64) as u32;
+        (w, h)
+    } else {
+        let h = dst_h;
+        let w = ((dst_h as u64 * src_w as u64) / src_h as u64) as u32;
+        (w, h)
+    };
+    w = (w & !1).max(2).min(dst_w);
+    h = (h & !1).max(2).min(dst_h);
+    let off_x = ((dst_w - w) / 2) & !1;
+    let off_y = ((dst_h - h) / 2) & !1;
+    (w, h, off_x, off_y)
+}
+
 pub fn run_encode_loop(
     latest_frame: SharedFrame,
+    audio_buf: Option<SharedAudioBuffer>,
     crop: Option<CropRect>,
-    peer_ip: String,
-    rtp_port: u16,
+    target: EncodeTarget,
     width: u32,
     height: u32,
     fps: u32,
@@ -62,9 +100,9 @@ pub fn run_encode_loop(
 ) {
     if let Err(e) = encode_loop_inner(
         latest_frame,
+        audio_buf,
         crop,
-        &peer_ip,
-        rtp_port,
+        target,
         width,
         height,
         fps,
@@ -76,11 +114,66 @@ pub fn run_encode_loop(
     }
 }
 
+enum OutputSink {
+    RtpUdp(TsRtpSender),
+    HttpFmp4(Fmp4Muxer),
+    AirPlayMirror(mpsc::Sender<AirPlayFrame>, u32, u32),
+}
+
+impl OutputSink {
+    fn send_video(&mut self, annex_b: &[u8], pts_90k: u64, is_idr: bool) -> Result<()> {
+        match self {
+            Self::RtpUdp(s) => s.send_h264_access_unit(annex_b, pts_90k, is_idr),
+            Self::HttpFmp4(m) => m.write_video_annex_b(annex_b, pts_90k, is_idr),
+            Self::AirPlayMirror(tx, w, h) => {
+                let (avcc, sps_pps) = annex_b_to_avcc(annex_b);
+                let frame = AirPlayFrame::VideoAvcc {
+                    data: avcc,
+                    pts_us: pts_90k * 1000 / 90,
+                    is_idr,
+                    width: *w,
+                    height: *h,
+                    sps_pps,
+                };
+                let _ = tx.try_send(frame);
+                Ok(())
+            }
+        }
+    }
+
+    fn send_audio(&mut self, raw_aac: &[u8], pts_90k: u64) -> Result<()> {
+        match self {
+            Self::RtpUdp(s) => {
+                let adts = wrap_aac_adts(raw_aac);
+                s.send_aac_adts_frame(&adts, pts_90k)
+            }
+            Self::HttpFmp4(m) => m.write_audio_aac(raw_aac, pts_90k),
+            Self::AirPlayMirror(tx, _, _) => {
+                let frame = AirPlayFrame::AudioAac {
+                    data: raw_aac.to_vec(),
+                    pts_us: pts_90k * 1000 / 90,
+                };
+                let _ = tx.try_send(frame);
+                Ok(())
+            }
+        }
+    }
+}
+
+struct SwsState {
+    src_w: u32,
+    src_h: u32,
+    fmt: CapturePixelFormat,
+    off_x: u32,
+    off_y: u32,
+    ctx: SwsContext,
+}
+
 fn encode_loop_inner(
     latest_frame: SharedFrame,
+    audio_buf: Option<SharedAudioBuffer>,
     crop: Option<CropRect>,
-    peer_ip: &str,
-    rtp_port: u16,
+    target: EncodeTarget,
     width: u32,
     height: u32,
     fps: u32,
@@ -90,19 +183,50 @@ fn encode_loop_inner(
 ) -> Result<()> {
     ffmpeg::init().context("Failed to initialize FFmpeg")?;
 
-    let (mut backend, enc_name) = match open_vaapi_encoder(width, height, fps) {
+    let short_gop = matches!(target, EncodeTarget::HttpFmp4 { .. });
+    let gop_size = if short_gop { fps * 2 } else { fps * 10 };
+
+    let (mut backend, enc_name) = match open_vaapi_encoder(width, height, fps, gop_size) {
         Ok(b) => (b, "h264_vaapi".to_string()),
         Err(e) => {
             warn!("h264_vaapi unavailable ({e:#}), falling back to libx264");
-            (open_x264_encoder(width, height, fps)?, "libx264".to_string())
+            (open_x264_encoder(width, height, fps, gop_size)?, "libx264".to_string())
         }
     };
     let _ = encoder_name_tx.send(enc_name.clone());
-    info!("Started direct FFmpeg {enc_name} -> pure-Rust MPEG-TS/RTP to {peer_ip}:{rtp_port}");
 
-    let mut sender = TsRtpSender::connect(peer_ip, rtp_port)?;
-    let mut sws: Option<(u32, u32, CapturePixelFormat, SwsContext)> = None;
+    let audio_enabled = audio_buf.is_some();
+    let mut aac_enc = if audio_enabled {
+        match open_aac_encoder() {
+            Ok(enc) => Some(enc),
+            Err(e) => {
+                warn!("AAC encoder unavailable ({e:#}), continuing video-only");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut sink = match target {
+        EncodeTarget::RtpUdp { peer_ip, rtp_port } => {
+            info!("Started FFmpeg {enc_name} -> MPEG-TS/RTP to {peer_ip}:{rtp_port}");
+            OutputSink::RtpUdp(TsRtpSender::connect(&peer_ip, rtp_port, aac_enc.is_some())?)
+        }
+        EncodeTarget::HttpFmp4 { broadcaster } => {
+            info!("Started FFmpeg {enc_name} -> HTTP fMP4 stream");
+            OutputSink::HttpFmp4(Fmp4Muxer::new(broadcaster, width, height, fps, aac_enc.is_some())?)
+        }
+        EncodeTarget::AirPlayMirror { frame_tx } => {
+            info!("Started FFmpeg {enc_name} -> AirPlay mirror stream");
+            OutputSink::AirPlayMirror(frame_tx, width, height)
+        }
+    };
+
+    let mut sws: Option<SwsState> = None;
     let mut nv12_frame = ffmpeg::frame::Video::new(Pixel::NV12, width, height);
+    fill_nv12_black(&mut nv12_frame, width, height);
+
     let mut have_frame = false;
     let mut last_seq = 0u64;
 
@@ -124,7 +248,6 @@ fn encode_loop_inner(
     let mut stat_idrs: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
-        // Pull newest PipeWire frame if available
         let maybe_raw: Option<RawFrame> = {
             let guard = latest_frame.lock().ok();
             guard.and_then(|g| {
@@ -159,12 +282,16 @@ fn encode_loop_inner(
             last_sent = Instant::now();
 
             let (enc_us, recv_us, send_us, bytes, idrs) =
-                encode_and_send(&mut backend, &mut nv12_frame, pts_90k, is_idr_req, &mut sender)?;
+                encode_and_send(&mut backend, &mut nv12_frame, pts_90k, is_idr_req, &mut sink)?;
             stat_encode_us += enc_us + recv_us;
             stat_send_us += send_us;
             stat_bytes += bytes;
             stat_idrs += idrs;
             stat_frames += 1;
+        }
+
+        if let (Some(buf), Some(a_enc)) = (&audio_buf, &mut aac_enc) {
+            drain_and_send_audio(buf, a_enc, &mut sink, start)?;
         }
 
         let elapsed = stat_window_start.elapsed();
@@ -199,7 +326,26 @@ fn encode_loop_inner(
     Ok(())
 }
 
-fn open_vaapi_encoder(width: u32, height: u32, fps: u32) -> Result<EncoderBackend> {
+fn fill_nv12_black(frame: &mut ffmpeg::frame::Video, width: u32, height: u32) {
+    let y_stride = frame.stride(0);
+    let y_plane = frame.data_mut(0);
+    for row in 0..height as usize {
+        let start = row * y_stride;
+        if let Some(dst) = y_plane.get_mut(start..start + width as usize) {
+            dst.fill(16);
+        }
+    }
+    let uv_stride = frame.stride(1);
+    let uv_plane = frame.data_mut(1);
+    for row in 0..(height as usize / 2) {
+        let start = row * uv_stride;
+        if let Some(dst) = uv_plane.get_mut(start..start + width as usize) {
+            dst.fill(128);
+        }
+    }
+}
+
+fn open_vaapi_encoder(width: u32, height: u32, fps: u32, gop_size: u32) -> Result<EncoderBackend> {
     let codec = ffmpeg::encoder::find_by_name("h264_vaapi")
         .ok_or_else(|| anyhow!("FFmpeg h264_vaapi codec not found"))?;
 
@@ -252,7 +398,7 @@ fn open_vaapi_encoder(width: u32, height: u32, fps: u32) -> Result<EncoderBacken
         (*raw).bit_rate = 4_500_000;
         (*raw).rc_max_rate = 4_500_000;
         (*raw).rc_buffer_size = 562_500;
-        (*raw).gop_size = (fps * 10) as i32;
+        (*raw).gop_size = gop_size as i32;
         (*raw).max_b_frames = 0;
         (*raw).hw_frames_ctx = ffi::av_buffer_ref(hw_frames_ctx);
     }
@@ -275,7 +421,7 @@ fn open_vaapi_encoder(width: u32, height: u32, fps: u32) -> Result<EncoderBacken
     })
 }
 
-fn open_x264_encoder(width: u32, height: u32, fps: u32) -> Result<EncoderBackend> {
+fn open_x264_encoder(width: u32, height: u32, fps: u32, gop_size: u32) -> Result<EncoderBackend> {
     let codec = ffmpeg::encoder::find_by_name("libx264")
         .or_else(|| ffmpeg::encoder::find(ffmpeg::codec::Id::H264))
         .ok_or_else(|| anyhow!("No software H.264 encoder found"))?;
@@ -291,7 +437,7 @@ fn open_x264_encoder(width: u32, height: u32, fps: u32) -> Result<EncoderBackend
         (*raw).bit_rate = 4_096_000;
         (*raw).rc_max_rate = 4_096_000;
         (*raw).rc_buffer_size = 512_000;
-        (*raw).gop_size = (fps * 10) as i32;
+        (*raw).gop_size = gop_size as i32;
         (*raw).max_b_frames = 0;
     }
 
@@ -310,12 +456,90 @@ fn open_x264_encoder(width: u32, height: u32, fps: u32) -> Result<EncoderBackend
     Ok(EncoderBackend::Software { enc })
 }
 
+fn open_aac_encoder() -> Result<ffmpeg::encoder::Audio> {
+    let codec = ffmpeg::encoder::find(ffmpeg::codec::Id::AAC)
+        .ok_or_else(|| anyhow!("FFmpeg AAC encoder not found"))?;
+    let mut ctx = ffmpeg::codec::context::Context::new_with_codec(codec);
+    unsafe {
+        let raw = ctx.as_mut_ptr();
+        (*raw).sample_rate = AUDIO_SAMPLE_RATE as i32;
+        (*raw).sample_fmt = ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP;
+        (*raw).bit_rate = 128_000;
+        (*raw).time_base = ffi::AVRational {
+            num: 1,
+            den: AUDIO_SAMPLE_RATE as i32,
+        };
+        ffi::av_channel_layout_default(&mut (*raw).ch_layout, AUDIO_CHANNELS as i32);
+    }
+    let enc = ctx
+        .encoder()
+        .audio()?
+        .open()
+        .context("Failed to open AAC encoder")?;
+    Ok(enc)
+}
+
+fn drain_and_send_audio(
+    buf: &SharedAudioBuffer,
+    enc: &mut ffmpeg::encoder::Audio,
+    sink: &mut OutputSink,
+    start: Instant,
+) -> Result<()> {
+    const AAC_FRAME_SAMPLES: usize = 1024;
+    let needed = AAC_FRAME_SAMPLES * (AUDIO_CHANNELS as usize);
+
+    loop {
+        let chunk: Option<Vec<f32>> = {
+            let mut q = buf.lock().unwrap();
+            if q.len() >= needed {
+                Some(q.drain(..needed).collect())
+            } else {
+                None
+            }
+        };
+        let Some(interleaved) = chunk else {
+            break;
+        };
+
+        let mut frame = ffmpeg::frame::Audio::new(
+            ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar),
+            AAC_FRAME_SAMPLES,
+            ffmpeg::ChannelLayout::STEREO,
+        );
+        frame.set_rate(AUDIO_SAMPLE_RATE);
+
+        {
+            let left = frame.plane_mut::<f32>(0);
+            for (i, sample) in left.iter_mut().take(AAC_FRAME_SAMPLES).enumerate() {
+                *sample = interleaved[i * 2];
+            }
+        }
+        {
+            let right = frame.plane_mut::<f32>(1);
+            for (i, sample) in right.iter_mut().take(AAC_FRAME_SAMPLES).enumerate() {
+                *sample = interleaved[i * 2 + 1];
+            }
+        }
+        let pts_90k = start.elapsed().as_micros() as u64 * 90 / 1000;
+        frame.set_pts(Some(pts_90k as i64));
+        enc.send_frame(&frame)?;
+
+        let mut pkt = ffmpeg::Packet::empty();
+        while enc.receive_packet(&mut pkt).is_ok() {
+            if let Some(data) = pkt.data() {
+                sink.send_audio(data, pts_90k)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn convert_to_nv12(
     raw: &RawFrame,
     crop: Option<CropRect>,
     dst_w: u32,
     dst_h: u32,
-    sws_cache: &mut Option<(u32, u32, CapturePixelFormat, SwsContext)>,
+    sws_cache: &mut Option<SwsState>,
     nv12_frame: &mut ffmpeg::frame::Video,
 ) -> Result<()> {
     let (src_x, src_y, src_w, src_h) = match crop {
@@ -332,42 +556,62 @@ fn convert_to_nv12(
 
     let need_new = !matches!(
         sws_cache,
-        Some((w, h, f, _)) if *w == src_w && *h == src_h && *f == raw.format
+        Some(s) if s.src_w == src_w && s.src_h == src_h && s.fmt == raw.format
     );
     if need_new {
+        let (scaled_w, scaled_h, off_x, off_y) = fit_aspect_even(src_w, src_h, dst_w, dst_h);
+        // Re-fill black YUV borders whenever geometry changes
+        fill_nv12_black(nv12_frame, dst_w, dst_h);
         let mut ctx = SwsContext::get(
             src_pix,
             src_w,
             src_h,
             Pixel::NV12,
-            dst_w,
-            dst_h,
-            SwsFlags::POINT,
+            scaled_w,
+            scaled_h,
+            SwsFlags::BILINEAR,
         )?;
         unsafe {
             let opt_name = CString::new("threads").unwrap();
             ffi::av_opt_set_int(ctx.as_mut_ptr() as *mut std::ffi::c_void, opt_name.as_ptr(), 4, 0);
         }
-        *sws_cache = Some((src_w, src_h, raw.format, ctx));
+        *sws_cache = Some(SwsState {
+            src_w,
+            src_h,
+            fmt: raw.format,
+            off_x,
+            off_y,
+            ctx,
+        });
     }
 
-    let (_, _, _, sws) = sws_cache.as_mut().unwrap();
+    let state = sws_cache.as_mut().unwrap();
     let src_stride = raw.stride as usize;
     let src_offset = (src_y as usize) * src_stride + (src_x as usize) * 4;
-    let src_ptr = unsafe { raw.data.as_ptr().add(src_offset) };
+    let src_ptr = raw.data[src_offset..].as_ptr();
     let src_slice: [*const u8; 4] = [src_ptr, ptr::null(), ptr::null(), ptr::null()];
     let src_linesize: [i32; 4] = [raw.stride as i32, 0, 0, 0];
 
     unsafe {
         let dst_frame = nv12_frame.as_mut_ptr();
+        let y_stride = (*dst_frame).linesize[0];
+        let uv_stride = (*dst_frame).linesize[1];
+        let y_ptr = (*dst_frame)
+            .data[0]
+            .add((state.off_y as usize) * (y_stride as usize) + (state.off_x as usize));
+        let uv_ptr = (*dst_frame)
+            .data[1]
+            .add(((state.off_y as usize) / 2) * (uv_stride as usize) + (state.off_x as usize));
+        let mut dst_slice: [*mut u8; 4] = [y_ptr, uv_ptr, ptr::null_mut(), ptr::null_mut()];
+        let dst_linesize: [i32; 4] = [y_stride, uv_stride, 0, 0];
         ffi::sws_scale(
-            sws.as_mut_ptr(),
+            state.ctx.as_mut_ptr(),
             src_slice.as_ptr(),
             src_linesize.as_ptr(),
             0,
             src_h as i32,
-            (*dst_frame).data.as_ptr() as *const *mut u8,
-            (*dst_frame).linesize.as_ptr(),
+            dst_slice.as_mut_ptr(),
+            dst_linesize.as_ptr(),
         );
     }
     Ok(())
@@ -378,7 +622,7 @@ fn encode_and_send(
     sw_frame: &mut ffmpeg::frame::Video,
     pts_90k: u64,
     want_idr: bool,
-    sender: &mut TsRtpSender,
+    sink: &mut OutputSink,
 ) -> Result<(u64, u64, u64, u64, u64)> {
     let t_enc = Instant::now();
     match backend {
@@ -415,7 +659,7 @@ fn encode_and_send(
             }
             enc.send_frame(&hw_frame)?;
             let enc_us = t_enc.elapsed().as_micros() as u64;
-            let (recv_us, send_us, bytes, idrs) = drain_packets(enc, pts_90k, sender)?;
+            let (recv_us, send_us, bytes, idrs) = drain_packets(enc, pts_90k, sink)?;
             Ok((enc_us, recv_us, send_us, bytes, idrs))
         }
         EncoderBackend::Software { enc } => {
@@ -427,7 +671,7 @@ fn encode_and_send(
             }
             enc.send_frame(sw_frame)?;
             let enc_us = t_enc.elapsed().as_micros() as u64;
-            let (recv_us, send_us, bytes, idrs) = drain_packets(enc, pts_90k, sender)?;
+            let (recv_us, send_us, bytes, idrs) = drain_packets(enc, pts_90k, sink)?;
             Ok((enc_us, recv_us, send_us, bytes, idrs))
         }
     }
@@ -436,7 +680,7 @@ fn encode_and_send(
 fn drain_packets(
     enc: &mut ffmpeg::encoder::Video,
     fallback_pts: u64,
-    sender: &mut TsRtpSender,
+    sink: &mut OutputSink,
 ) -> Result<(u64, u64, u64, u64)> {
     let mut pkt = ffmpeg::Packet::empty();
     let mut total_bytes = 0u64;
@@ -459,9 +703,107 @@ fn drain_packets(
             }
             total_bytes += data.len() as u64;
             let t_s = Instant::now();
-            sender.send_h264_access_unit(data, pts, is_idr)?;
+            sink.send_video(data, pts, is_idr)?;
             send_us += t_s.elapsed().as_micros() as u64;
         }
     }
     Ok((recv_us, send_us, total_bytes, idrs))
+}
+
+fn wrap_aac_adts(raw_aac: &[u8]) -> Vec<u8> {
+    let frame_len = raw_aac.len() + 7;
+    let profile = 1u8; // AAC-LC (object type 2 - 1)
+    let freq_idx = 3u8; // 48000 Hz
+    let chan_cfg = 2u8; // Stereo
+    let mut out = Vec::with_capacity(frame_len);
+    out.push(0xFF);
+    out.push(0xF1);
+    out.push(((profile & 0x03) << 6) | ((freq_idx & 0x0F) << 2) | ((chan_cfg >> 2) & 0x01));
+    out.push(((chan_cfg & 0x03) << 6) | (((frame_len >> 11) & 0x03) as u8));
+    out.push(((frame_len >> 3) & 0xFF) as u8);
+    out.push((((frame_len & 0x07) as u8) << 5) | 0x1F);
+    out.push(0xFC);
+    out.extend_from_slice(raw_aac);
+    out
+}
+
+/// Convert H.264 Annex-B byte stream into 4-byte length-prefixed AVCC NALUs and extract (SPS, PPS).
+pub(crate) fn annex_b_to_avcc(annex_b: &[u8]) -> (Vec<u8>, Option<(Vec<u8>, Vec<u8>)>) {
+    let mut nalus = Vec::new();
+    let mut i = 0;
+    while i < annex_b.len() {
+        let sc_len = if i + 4 <= annex_b.len() && annex_b[i..i + 4] == [0, 0, 0, 1] {
+            4
+        } else if i + 3 <= annex_b.len() && annex_b[i..i + 3] == [0, 0, 1] {
+            3
+        } else {
+            i += 1;
+            continue;
+        };
+        let start = i + sc_len;
+        let mut end = start;
+        while end < annex_b.len() {
+            if (end + 4 <= annex_b.len() && annex_b[end..end + 4] == [0, 0, 0, 1])
+                || (end + 3 <= annex_b.len() && annex_b[end..end + 3] == [0, 0, 1])
+            {
+                break;
+            }
+            end += 1;
+        }
+        if start < end {
+            nalus.push(&annex_b[start..end]);
+        }
+        i = end;
+    }
+
+    let mut sps: Option<Vec<u8>> = None;
+    let mut pps: Option<Vec<u8>> = None;
+    let mut avcc = Vec::with_capacity(annex_b.len());
+    for nalu in nalus {
+        let nalu_type = nalu[0] & 0x1F;
+        if nalu_type == 7 {
+            sps = Some(nalu.to_vec());
+            continue;
+        }
+        if nalu_type == 8 {
+            pps = Some(nalu.to_vec());
+            continue;
+        }
+        if nalu_type == 9 {
+            continue;
+        }
+        avcc.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
+        avcc.extend_from_slice(nalu);
+    }
+
+    let sps_pps = match (sps, pps) {
+        (Some(s), Some(p)) => Some((s, p)),
+        _ => None,
+    };
+    (avcc, sps_pps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_aspect_letterboxes_ultrawide_to_16_9() {
+        let (w, h, ox, oy) = fit_aspect_even(3440, 1440, 1920, 1080);
+        assert_eq!(w, 1920);
+        assert_eq!(ox, 0);
+        assert!((800..=804).contains(&h));
+        assert_eq!(h % 2, 0);
+        assert_eq!(oy % 2, 0);
+        assert_eq!(oy, ((1080 - h) / 2) & !1);
+    }
+
+    #[test]
+    fn fit_aspect_pillarboxes_4_3_to_16_9() {
+        let (w, h, ox, oy) = fit_aspect_even(1024, 768, 1920, 1080);
+        assert_eq!(w, 1440);
+        assert_eq!(h, 1080);
+        assert_eq!(ox, 240);
+        assert_eq!(oy, 0);
+    }
 }

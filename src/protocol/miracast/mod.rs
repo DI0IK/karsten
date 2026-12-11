@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use zbus::zvariant::OwnedObjectPath;
 
-use crate::protocol::{BackendEvent, MediaControl, MediaTarget, SinkBackend};
+use crate::protocol::{BackendEvent, ConnectParams, MediaControl, MediaTarget, SinkBackend};
 use crate::types::{SinkInfo, SinkProtocol};
 
 use self::nm_p2p::NmP2pClient;
@@ -79,8 +79,7 @@ impl SinkBackend for MiracastBackend {
     async fn connect(
         &self,
         sink_id: &str,
-        pin: Option<&str>,
-        audio: bool,
+        params: ConnectParams<'_>,
         events: mpsc::UnboundedSender<BackendEvent>,
     ) -> Result<(MediaTarget, mpsc::UnboundedReceiver<MediaControl>)> {
         // Stop the 20s StartFind refresh timer without calling NM StopFind (matching GND).
@@ -91,9 +90,14 @@ impl SinkBackend for MiracastBackend {
 
         // Start RTSP listener BEFORE/CONCURRENTLY with P2P activation so we don't miss sink connect
         let rtsp_events = events.clone();
-        let rtsp_fut = tokio::spawn(async move { rtsp::accept_and_negotiate(audio, rtsp_events).await });
+        let audio = params.audio;
+        let touch = params.touch;
+        let crop = params.crop;
+        let rtsp_fut = tokio::spawn(async move {
+            rtsp::accept_and_negotiate(audio, touch, crop, rtsp_events).await
+        });
 
-        let ac_path = match self.nm.connect_p2p(sink_id, pin).await {
+        let ac_path = match self.nm.connect_p2p(sink_id, params.pin).await {
             Ok(p) => p,
             Err(e) => {
                 rtsp_fut.abort();

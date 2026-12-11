@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -9,15 +10,31 @@ use tracing::{error, info, warn};
 use crate::capture::{CompositorBackend, detect_compositor};
 use crate::ipc::{DaemonEvent, Request, Response, socket_path};
 use crate::media::{self, ActivePipeline};
+use crate::protocol::airplay::AirPlayBackend;
+use crate::protocol::chromecast::ChromecastBackend;
+use crate::protocol::mdns::MdnsRegistry;
 use crate::protocol::miracast::MiracastBackend;
-use crate::protocol::{BackendEvent, SinkBackend};
-use crate::types::{CaptureMode, CastState, SinkInfo};
+use crate::protocol::ms_mice::MsMiceBackend;
+use crate::protocol::{BackendEvent, ConnectParams, SinkBackend};
+use crate::types::{CaptureMode, CastState, SinkInfo, SinkProtocol};
 
 struct DaemonState {
-    sinks: Vec<SinkInfo>,
+    sinks_by_protocol: HashMap<SinkProtocol, Vec<SinkInfo>>,
     cast_state: CastState,
     active_pipeline: Option<ActivePipeline>,
     active_backend_idx: Option<usize>,
+}
+
+impl DaemonState {
+    fn merged_sinks(&self) -> Vec<SinkInfo> {
+        let mut all: Vec<SinkInfo> = self
+            .sinks_by_protocol
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect();
+        all.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        all
+    }
 }
 
 pub struct Daemon {
@@ -29,16 +46,31 @@ pub struct Daemon {
 
 impl Daemon {
     pub async fn new() -> Result<Arc<Self>> {
-        let miracast: Arc<dyn SinkBackend> = Arc::new(MiracastBackend::new().await?);
+        let mut backends: Vec<Arc<dyn SinkBackend>> = Vec::new();
+
+        match MiracastBackend::new().await {
+            Ok(b) => backends.push(Arc::new(b)),
+            Err(e) => warn!("Miracast P2P backend unavailable: {e:#}"),
+        }
+
+        match MdnsRegistry::new() {
+            Ok(mdns) => {
+                backends.push(Arc::new(MsMiceBackend::new(mdns.clone())));
+                backends.push(Arc::new(ChromecastBackend::new(mdns.clone())));
+                backends.push(Arc::new(AirPlayBackend::new(mdns)));
+            }
+            Err(e) => warn!("mDNS discovery unavailable (MS-MICE/Chromecast/AirPlay disabled): {e:#}"),
+        }
+
         let compositor = detect_compositor();
         info!("Detected compositor backend: {}", compositor.name());
 
         let (events_tx, _) = broadcast::channel(64);
         let daemon = Arc::new(Self {
-            backends: vec![miracast],
+            backends,
             compositor,
             state: Mutex::new(DaemonState {
-                sinks: Vec::new(),
+                sinks_by_protocol: HashMap::new(),
                 cast_state: CastState::Idle,
                 active_pipeline: None,
                 active_backend_idx: None,
@@ -50,43 +82,65 @@ impl Daemon {
         Ok(daemon)
     }
 
-    async fn start_discovery_all(self: &Arc<Self>) {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        for backend in &self.backends {
-            if let Err(e) = backend.start_discovery(tx.clone()).await {
-                warn!("Discovery failed for {}: {e}", backend.protocol());
-            }
-        }
-
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    BackendEvent::SinksChanged(sinks) => {
-                        let mut st = this.state.lock().await;
-                        st.sinks = sinks.clone();
-                        let _ = this.events_tx.send(DaemonEvent::SinksUpdated { sinks });
-                    }
-                    BackendEvent::StageUpdate(stage) => {
-                        let mut st = this.state.lock().await;
-                        if let CastState::ConnectingP2p { sink_name }
-                        | CastState::NegotiatingRtsp { sink_name, .. } = &st.cast_state
-                        {
-                            let next = CastState::NegotiatingRtsp {
-                                sink_name: sink_name.clone(),
-                                stage,
-                            };
-                            st.cast_state = next.clone();
-                            let _ = this.events_tx.send(DaemonEvent::StateChanged { state: next });
+    fn start_discovery_all(
+        self: &Arc<Self>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            for backend in &self.backends {
+                let proto = backend.protocol();
+                let (b_tx, mut b_rx) = mpsc::unbounded_channel();
+                if let Err(e) = backend.start_discovery(b_tx).await {
+                    warn!("Discovery failed for {proto}: {e}");
+                    continue;
+                }
+                let agg_tx = tx.clone();
+                tokio::spawn(async move {
+                    while let Some(ev) = b_rx.recv().await {
+                        if agg_tx.send((proto, ev)).is_err() {
+                            break;
                         }
                     }
-                    BackendEvent::Disconnected(reason) => {
-                        warn!("Backend disconnected: {reason:?}");
-                        let _ = this.disconnect_internal().await;
+                });
+            }
+
+            let this = Arc::clone(self);
+            tokio::spawn(async move {
+                while let Some((proto, ev)) = rx.recv().await {
+                    match ev {
+                        BackendEvent::SinksChanged(sinks) => {
+                            let merged = {
+                                let mut st = this.state.lock().await;
+                                st.sinks_by_protocol.insert(proto, sinks);
+                                st.merged_sinks()
+                            };
+                            let _ = this.events_tx.send(DaemonEvent::SinksUpdated { sinks: merged });
+                        }
+                        BackendEvent::StageUpdate(stage) => {
+                            let mut st = this.state.lock().await;
+                            if let CastState::Connecting {
+                                sink_name,
+                                protocol,
+                                ..
+                            } = &st.cast_state
+                            {
+                                let next = CastState::Connecting {
+                                    sink_name: sink_name.clone(),
+                                    protocol: *protocol,
+                                    stage,
+                                };
+                                st.cast_state = next.clone();
+                                let _ = this.events_tx.send(DaemonEvent::StateChanged { state: next });
+                            }
+                        }
+                        BackendEvent::Disconnected(reason) => {
+                            warn!("Backend {proto} disconnected: {reason:?}");
+                            let _ = this.disconnect_internal().await;
+                        }
                     }
                 }
-            }
-        });
+            });
+        })
     }
 
     async fn set_state(&self, state: CastState) {
@@ -95,14 +149,15 @@ impl Daemon {
     }
 
     async fn refresh_sinks(&self) -> Result<Vec<SinkInfo>> {
-        let mut all = Vec::new();
+        let mut map = HashMap::new();
         for backend in &self.backends {
-            if let Ok(mut list) = backend.list_sinks().await {
-                all.append(&mut list);
+            if let Ok(list) = backend.list_sinks().await {
+                map.insert(backend.protocol(), list);
             }
         }
-        self.state.lock().await.sinks = all.clone();
-        Ok(all)
+        let mut st = self.state.lock().await;
+        st.sinks_by_protocol = map;
+        Ok(st.merged_sinks())
     }
 
     async fn find_backend_for_sink(&self, sink_id: &str) -> Option<(usize, SinkInfo)> {
@@ -117,7 +172,7 @@ impl Daemon {
         Some((idx, sink))
     }
 
-    async fn disconnect_internal(&self) -> Result<()> {
+    async fn disconnect_internal(self: &Arc<Self>) -> Result<()> {
         let (pipeline, backend_idx) = {
             let mut st = self.state.lock().await;
             (st.active_pipeline.take(), st.active_backend_idx.take())
@@ -131,11 +186,10 @@ impl Daemon {
             }
         }
         self.set_state(CastState::Idle).await;
-        // Resume discovery
-        let (tx, _) = mpsc::unbounded_channel();
-        for b in &self.backends {
-            let _ = b.start_discovery(tx.clone()).await;
-        }
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            Box::pin(this.start_discovery_all()).await;
+        });
         Ok(())
     }
 
@@ -145,6 +199,7 @@ impl Daemon {
         pin: Option<String>,
         mode: CaptureMode,
         audio: bool,
+        touch: bool,
     ) -> Result<()> {
         let needs_disconnect = {
             let st = self.state.lock().await;
@@ -161,20 +216,24 @@ impl Daemon {
 
         let backend = Arc::clone(&self.backends[backend_idx]);
 
-        self.set_state(CastState::ConnectingP2p {
+        self.set_state(CastState::Connecting {
             sink_name: sink.name.clone(),
+            protocol: sink.protocol,
+            stage: "Initializing".into(),
         })
         .await;
 
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
         let this = Arc::clone(self);
         let sink_name_ev = sink.name.clone();
+        let sink_proto = sink.protocol;
         tokio::spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
                     BackendEvent::StageUpdate(stage) => {
-                        this.set_state(CastState::NegotiatingRtsp {
+                        this.set_state(CastState::Connecting {
                             sink_name: sink_name_ev.clone(),
+                            protocol: sink_proto,
                             stage,
                         })
                         .await;
@@ -188,44 +247,77 @@ impl Daemon {
             }
         });
 
-        // Start P2P handshake immediately alongside screen capture selection so the PIN
-        // doesn't expire while the user picks a monitor/region.
-        let (capture_res, connect_res) = tokio::join!(
-            self.compositor.start_capture(&mode),
-            backend.connect(&sink.id, pin.as_deref(), audio, ev_tx),
-        );
-
-        let capture = match capture_res {
-            Ok(c) => c,
-            Err(e) => {
-                if connect_res.is_ok() {
-                    let _ = backend.disconnect().await;
+        let (capture, target, ctrl_rx) = if matches!(mode, CaptureMode::Region) && touch {
+            let capture = match self.compositor.start_capture(&mode).await {
+                Ok(c) => c,
+                Err(e) => {
+                    self.set_state(CastState::Error {
+                        message: e.to_string(),
+                    })
+                    .await;
+                    return Err(e);
                 }
-                self.set_state(CastState::Error {
-                    message: e.to_string(),
-                })
-                .await;
-                return Err(e);
+            };
+            let params = ConnectParams {
+                pin: pin.as_deref(),
+                audio,
+                touch,
+                crop: capture.crop,
+            };
+            match backend.connect(&sink.id, params, ev_tx).await {
+                Ok((target, ctrl_rx)) => (capture, target, ctrl_rx),
+                Err(e) => {
+                    capture.cleanup();
+                    self.set_state(CastState::Error {
+                        message: e.to_string(),
+                    })
+                    .await;
+                    return Err(e);
+                }
             }
+        } else {
+            // Start handshake immediately alongside screen capture selection so any PIN
+            // doesn't expire while the user picks a monitor.
+            let params = ConnectParams {
+                pin: pin.as_deref(),
+                audio,
+                touch,
+                crop: None,
+            };
+            let (capture_res, connect_res) = tokio::join!(
+                self.compositor.start_capture(&mode),
+                backend.connect(&sink.id, params, ev_tx),
+            );
+
+            let capture = match capture_res {
+                Ok(c) => c,
+                Err(e) => {
+                    if connect_res.is_ok() {
+                        let _ = backend.disconnect().await;
+                    }
+                    self.set_state(CastState::Error {
+                        message: e.to_string(),
+                    })
+                    .await;
+                    return Err(e);
+                }
+            };
+
+            let (target, ctrl_rx) = match connect_res {
+                Ok(v) => v,
+                Err(e) => {
+                    capture.cleanup();
+                    self.set_state(CastState::Error {
+                        message: e.to_string(),
+                    })
+                    .await;
+                    return Err(e);
+                }
+            };
+            (capture, target, ctrl_rx)
         };
 
-        let (target, ctrl_rx) = match connect_res {
-            Ok(v) => v,
-            Err(e) => {
-                capture.cleanup();
-                self.set_state(CastState::Error {
-                    message: e.to_string(),
-                })
-                .await;
-                return Err(e);
-            }
-        };
-
-        let resolution = match &target {
-            crate::protocol::MediaTarget::RtpUdp {
-                width, height, fps, ..
-            } => format!("{width}x{height}@{fps}"),
-        };
+        let resolution = target.resolution_label();
 
         let active = match media::start_pipeline(capture, target, ctrl_rx) {
             Ok(p) => p,
@@ -249,8 +341,11 @@ impl Daemon {
         self.set_state(CastState::Streaming {
             sink_name: sink.name,
             sink_id: sink.id,
+            protocol: sink.protocol,
             mode,
             audio,
+            touch_enabled: touch
+                && matches!(sink.protocol, SinkProtocol::MiracastP2p | SinkProtocol::MsMice),
             resolution,
             encoder: encoder_name,
         })
@@ -306,10 +401,7 @@ impl Daemon {
                     write_json(&mut write_half, &Response::Sinks { sinks }).await?;
                 }
                 Request::RefreshDiscovery => {
-                    let (tx, _) = mpsc::unbounded_channel();
-                    for b in &self.backends {
-                        let _ = b.start_discovery(tx.clone()).await;
-                    }
+                    self.start_discovery_all().await;
                     write_json(&mut write_half, &Response::Ok).await?;
                 }
                 Request::RequestPin { sink_id } => {
@@ -343,8 +435,9 @@ impl Daemon {
                     pin,
                     mode,
                     audio,
+                    touch,
                 } => {
-                    let resp = match self.handle_connect(sink_id, pin, mode, audio).await {
+                    let resp = match self.handle_connect(sink_id, pin, mode, audio, touch).await {
                         Ok(()) => Response::Ok,
                         Err(e) => {
                             error!("Connect failed: {e:#}");

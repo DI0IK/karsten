@@ -1,0 +1,337 @@
+use std::net::SocketAddr;
+
+use anyhow::Result;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UnixStream};
+use tokio::sync::oneshot;
+use tracing::{debug, info, warn};
+
+use crate::input::{TouchCommand, inputd_socket_path};
+use crate::types::CropRect;
+
+pub const DEFAULT_UIBC_PORT: u16 = 19001;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UibcCapability {
+    pub generic_touch: bool,
+    pub generic_mouse: bool,
+    pub port: Option<u16>,
+}
+
+/// Parse `wfd_uibc_capability: ...` from an RTSP M3 `GET_PARAMETER` response body.
+pub fn parse_uibc_capability(body: &str) -> Option<UibcCapability> {
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("wfd_uibc_capability:") {
+            let val = rest.trim();
+            if val.eq_ignore_ascii_case("none") {
+                return None;
+            }
+            let lower = val.to_ascii_lowercase();
+            let generic_touch = lower.contains("singletouch")
+                || lower.contains("multitouch")
+                || lower.contains("generic");
+            let generic_mouse = lower.contains("mouse");
+            let port = val
+                .split(';')
+                .find_map(|part| {
+                    let p = part.trim();
+                    p.strip_prefix("port=")
+                        .and_then(|num| num.trim().parse::<u16>().ok())
+                });
+            return Some(UibcCapability {
+                generic_touch,
+                generic_mouse,
+                port,
+            });
+        }
+    }
+    None
+}
+
+/// Format M4 `SET_PARAMETER` lines to enable UIBC generic touch on `port`.
+pub fn format_uibc_m4_params(port: u16) -> String {
+    format!(
+        "wfd_uibc_capability: input_category_list=GENERIC; generic_cap_list=SingleTouch, MultiTouch; hidc_cap_list=none; port={port}\r\n\
+         wfd_uibc_setting: enable\r\n"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TouchContact {
+    pub pointer_id: u8,
+    pub x: u16,
+    pub y: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UibcGenericEvent {
+    TouchDown(Vec<TouchContact>),
+    TouchUp(Vec<TouchContact>),
+    TouchMove(Vec<TouchContact>),
+}
+
+/// Decode one WFD UIBC packet (4-byte header + payload).
+/// Returns `Ok(Some((total_bytes_consumed, event)))`, `Ok(None)` if non-touch/unsupported,
+/// or `Err` if more bytes are needed.
+pub fn decode_uibc_packet(buf: &[u8]) -> Option<(usize, Option<UibcGenericEvent>)> {
+    if buf.len() < 4 {
+        return None;
+    }
+    // WFD Spec Table 4-11:
+    // Byte 0: Version (3b) | T (1b) | Reserved (4b)
+    // Byte 1: Reserved (4b) | Input Category (4b): 0=GENERIC, 1=HIDC
+    // Bytes 2..4: Length (u16 BE, total packet length including 4-byte header)
+    let input_category = buf[1] & 0x0F;
+    let total_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    if total_len < 4 || buf.len() < total_len {
+        return None;
+    }
+
+    let has_timestamp = (buf[0] & 0x10) != 0;
+    let body_offset = if has_timestamp { 6 } else { 4 };
+    if total_len <= body_offset || input_category != 0 {
+        return Some((total_len, None));
+    }
+
+    let body = &buf[body_offset..total_len];
+    if body.len() < 3 {
+        return Some((total_len, None));
+    }
+    let ie_id = body[0];
+    let ie_len = u16::from_be_bytes([body[1], body[2]]) as usize;
+    let ie_data = body.get(3..3 + ie_len)?;
+
+    let ev = match ie_id {
+        0 | 1 | 2 => {
+            // Byte 0 of ie_data: num_pointers
+            // Followed by num_pointers * 5 bytes: (pointer_id: u8, x: u16 BE, y: u16 BE)
+            if ie_data.is_empty() {
+                return Some((total_len, None));
+            }
+            let num_pts = ie_data[0] as usize;
+            let mut contacts = Vec::with_capacity(num_pts);
+            for i in 0..num_pts {
+                let off = 1 + i * 5;
+                if off + 5 > ie_data.len() {
+                    break;
+                }
+                let pointer_id = ie_data[off];
+                let x = u16::from_be_bytes([ie_data[off + 1], ie_data[off + 2]]);
+                let y = u16::from_be_bytes([ie_data[off + 3], ie_data[off + 4]]);
+                contacts.push(TouchContact { pointer_id, x, y });
+            }
+            match ie_id {
+                0 => Some(UibcGenericEvent::TouchDown(contacts)),
+                1 => Some(UibcGenericEvent::TouchUp(contacts)),
+                _ => Some(UibcGenericEvent::TouchMove(contacts)),
+            }
+        }
+        _ => None,
+    };
+
+    Some((total_len, ev))
+}
+
+/// Map UIBC sink coordinates `(x, y)` in `[0..stream_w, 0..stream_h]` into target
+/// display coordinates, accounting for `CropRect` if in `Region` mode.
+pub fn map_uibc_coords(
+    x: u16,
+    y: u16,
+    stream_w: u32,
+    stream_h: u32,
+    crop: Option<CropRect>,
+) -> (i32, i32) {
+    let sw = stream_w.max(1) as f64;
+    let sh = stream_h.max(1) as f64;
+    let nx = (x as f64 / sw).clamp(0.0, 1.0);
+    let ny = (y as f64 / sh).clamp(0.0, 1.0);
+
+    match crop {
+        Some(c) => (
+            c.x as i32 + (nx * c.width as f64).round() as i32,
+            c.y as i32 + (ny * c.height as f64).round() as i32,
+        ),
+        None => (x as i32, y as i32),
+    }
+}
+
+/// Spawn UIBC TCP listener on `port`, forwarding decoded touch events to `karsten-inputd`.
+pub async fn spawn_uibc_listener(
+    port: u16,
+    stream_w: u32,
+    stream_h: u32,
+    crop: Option<CropRect>,
+    mut stop_rx: oneshot::Receiver<()>,
+) -> Result<()> {
+    let listener = TcpListener::bind(("0.0.0.0", port)).await?;
+    info!("UIBC TCP listener bound on 0.0.0.0:{port}");
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => {
+                    debug!("UIBC listener stopping");
+                    break;
+                }
+                res = listener.accept() => {
+                    match res {
+                        Ok((stream, addr)) => {
+                            info!("Miracast sink connected UIBC from {addr}");
+                            if let Err(e) = handle_uibc_client(stream, addr, stream_w, stream_h, crop).await {
+                                warn!("UIBC session ended ({addr}): {e:#}");
+                            }
+                        }
+                        Err(e) => {
+                            warn!("UIBC accept error: {e}");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(())
+}
+
+async fn handle_uibc_client(
+    mut tcp: tokio::net::TcpStream,
+    _addr: SocketAddr,
+    stream_w: u32,
+    stream_h: u32,
+    crop: Option<CropRect>,
+) -> Result<()> {
+    let sock_path = inputd_socket_path();
+    let mut inputd = UnixStream::connect(&sock_path).await.map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to connect to karsten-inputd at {}: {e}",
+            sock_path.display()
+        )
+    })?;
+
+    let (cfg_w, cfg_h) = match crop {
+        Some(c) => (c.x + c.width, c.y + c.height),
+        None => (stream_w, stream_h),
+    };
+    send_touch_cmd(&mut inputd, &TouchCommand::Configure { width: cfg_w, height: cfg_h }).await?;
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 1024];
+
+    loop {
+        let n = tcp.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+
+        while let Some((consumed, ev_opt)) = decode_uibc_packet(&buf) {
+            buf.drain(..consumed);
+            if let Some(ev) = ev_opt {
+                match ev {
+                    UibcGenericEvent::TouchDown(pts) => {
+                        for p in pts {
+                            let (mx, my) = map_uibc_coords(p.x, p.y, stream_w, stream_h, crop);
+                            send_touch_cmd(
+                                &mut inputd,
+                                &TouchCommand::TouchDown {
+                                    slot: p.pointer_id,
+                                    x: mx,
+                                    y: my,
+                                },
+                            )
+                            .await?;
+                        }
+                        send_touch_cmd(&mut inputd, &TouchCommand::Sync).await?;
+                    }
+                    UibcGenericEvent::TouchMove(pts) => {
+                        for p in pts {
+                            let (mx, my) = map_uibc_coords(p.x, p.y, stream_w, stream_h, crop);
+                            send_touch_cmd(
+                                &mut inputd,
+                                &TouchCommand::TouchMove {
+                                    slot: p.pointer_id,
+                                    x: mx,
+                                    y: my,
+                                },
+                            )
+                            .await?;
+                        }
+                        send_touch_cmd(&mut inputd, &TouchCommand::Sync).await?;
+                    }
+                    UibcGenericEvent::TouchUp(pts) => {
+                        for p in pts {
+                            send_touch_cmd(
+                                &mut inputd,
+                                &TouchCommand::TouchUp { slot: p.pointer_id },
+                            )
+                            .await?;
+                        }
+                        send_touch_cmd(&mut inputd, &TouchCommand::Sync).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn send_touch_cmd(stream: &mut UnixStream, cmd: &TouchCommand) -> Result<()> {
+    let mut line = serde_json::to_string(cmd)?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_uibc_capability_line() {
+        let body = "wfd_video_formats: 00\r\n\
+                    wfd_uibc_capability: input_category_list=GENERIC; generic_cap_list=SingleTouch, MultiTouch; hidc_cap_list=none; port=19001\r\n";
+        let cap = parse_uibc_capability(body).unwrap();
+        assert!(cap.generic_touch);
+        assert_eq!(cap.port, Some(19001));
+    }
+
+    #[test]
+    fn decode_touch_down_packet() {
+        // Header: ver=0, T=0, cat=GENERIC(0), len=13
+        // Body: ie_id=0 (TouchDown), ie_len=6, num_pts=1, ptr=0, x=500, y=300
+        let mut pkt = vec![0x00, 0x00, 0x00, 13];
+        pkt.push(0x00); // TouchDown
+        pkt.extend_from_slice(&6u16.to_be_bytes());
+        pkt.push(1); // 1 pointer
+        pkt.push(0); // pointer_id = 0
+        pkt.extend_from_slice(&500u16.to_be_bytes());
+        pkt.extend_from_slice(&300u16.to_be_bytes());
+
+        let (consumed, ev) = decode_uibc_packet(&pkt).unwrap();
+        assert_eq!(consumed, 13);
+        assert_eq!(
+            ev,
+            Some(UibcGenericEvent::TouchDown(vec![TouchContact {
+                pointer_id: 0,
+                x: 500,
+                y: 300
+            }]))
+        );
+    }
+
+    #[test]
+    fn map_coords_with_crop_rect() {
+        let crop = Some(CropRect {
+            x: 100,
+            y: 200,
+            width: 800,
+            height: 600,
+        });
+        let (x, y) = map_uibc_coords(960, 540, 1920, 1080, crop);
+        assert_eq!(x, 500);
+        assert_eq!(y, 500);
+    }
+}

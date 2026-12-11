@@ -8,7 +8,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::input::uibc;
 use crate::protocol::{BackendEvent, MediaControl};
+use crate::types::CropRect;
 
 /// Result of RTSP M1-M4 negotiation before SETUP/PLAY.
 #[derive(Debug, Clone)]
@@ -184,6 +186,8 @@ async fn write_all(stream: &mut tokio::net::tcp::OwnedWriteHalf, msg: &str) -> R
 /// M6/M7/keepalive loop. Returns the negotiated session + MediaControl receiver.
 pub async fn accept_and_negotiate(
     audio: bool,
+    uibc_enabled: bool,
+    crop: Option<CropRect>,
     events: mpsc::UnboundedSender<BackendEvent>,
 ) -> Result<(
     NegotiatedWfdSession,
@@ -294,6 +298,35 @@ pub async fn accept_and_negotiate(
         .map(|a| a.ip().to_string())
         .unwrap_or_else(|_| "192.168.1.2".to_string());
 
+    let mut uibc_stop_tx: Option<tokio::sync::oneshot::Sender<()>> = None;
+    let uibc_lines = if uibc_enabled {
+        if let Some(cap) = uibc::parse_uibc_capability(&m3_resp_body) {
+            if cap.generic_touch {
+                let uibc_port = cap.port.unwrap_or(uibc::DEFAULT_UIBC_PORT);
+                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+                match uibc::spawn_uibc_listener(uibc_port, 1920, 1080, crop, stop_rx).await {
+                    Ok(()) => {
+                        uibc_stop_tx = Some(stop_tx);
+                        info!("UIBC touch receive enabled on port {uibc_port}");
+                        uibc::format_uibc_m4_params(uibc_port)
+                    }
+                    Err(e) => {
+                        warn!("Failed to start UIBC listener: {e:#}");
+                        String::new()
+                    }
+                }
+            } else {
+                info!("Sink UIBC capability does not advertise generic touch");
+                String::new()
+            }
+        } else {
+            info!("Sink does not advertise UIBC capability");
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
     // M4: SET_PARAMETER (1920x1080p30 Constrained Baseline)
     let _ = events.send(BackendEvent::StageUpdate("RTSP M4 SET_PARAMETER".into()));
     let audio_line = if audio {
@@ -304,6 +337,7 @@ pub async fn accept_and_negotiate(
     let m4_body = format!(
         "wfd_video_formats: 00 00 02 04 00000080 00000000 00000000 00 0000 0000 00 none none\r\n\
          {audio_line}\
+         {uibc_lines}\
          wfd_presentation_URL: rtsp://{local_ip}/wfd1.0/streamid=0 none\r\n\
          wfd_client_rtp_ports: RTP/AVP/UDP;unicast {rtp_port} 0 mode=play\r\n"
     );
@@ -357,6 +391,9 @@ pub async fn accept_and_negotiate(
         loop {
             tokio::select! {
                 _ = &mut teardown_rx => {
+                    if let Some(tx) = uibc_stop_tx.take() {
+                        let _ = tx.send(());
+                    }
                     let cseq = next_cseq;
                     let td = format_request(
                         "SET_PARAMETER",
@@ -376,6 +413,9 @@ pub async fn accept_and_negotiate(
                     next_cseq += 1;
                     let ka = format_request("GET_PARAMETER", "rtsp://localhost/wfd1.0", cseq, &[("Session", session_id)], "");
                     if write_all(&mut write_half, &ka).await.is_err() {
+                        if let Some(tx) = uibc_stop_tx.take() {
+                            let _ = tx.send(());
+                        }
                         let _ = ctrl_tx.send(MediaControl::Stop);
                         let _ = events.send(BackendEvent::Disconnected(Some("RTSP keepalive failed".into())));
                         break;
