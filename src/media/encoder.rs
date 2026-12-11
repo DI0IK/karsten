@@ -107,9 +107,21 @@ fn encode_loop_inner(
     let mut last_seq = 0u64;
 
     let frame_period = Duration::from_nanos(1_000_000_000 / fps.max(1) as u64);
+    let keepalive_period = Duration::from_millis(100);
     let start = Instant::now();
     let mut next_tick = start;
+    let mut last_sent = start - keepalive_period;
     let mut frame_idx: u64 = 0;
+
+    // Per-second bottleneck telemetry
+    let mut stat_window_start = Instant::now();
+    let mut stat_frames: u64 = 0;
+    let mut stat_pw_updates: u64 = 0;
+    let mut stat_convert_us: u64 = 0;
+    let mut stat_encode_us: u64 = 0;
+    let mut stat_send_us: u64 = 0;
+    let mut stat_bytes: u64 = 0;
+    let mut stat_idrs: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
         // Pull newest PipeWire frame if available
@@ -126,18 +138,53 @@ fn encode_loop_inner(
             })
         };
 
+        let has_new_damage = maybe_raw.is_some();
         if let Some(raw) = maybe_raw {
             last_seq = raw.seq;
+            stat_pw_updates += 1;
+            let t0 = Instant::now();
             convert_to_nv12(&raw, crop, width, height, &mut sws, &mut nv12_frame)?;
+            stat_convert_us += t0.elapsed().as_micros() as u64;
             have_frame = true;
         }
 
-        if have_frame {
-            let pts_90k = start.elapsed().as_micros() as u64 * 90 / 1000;
-            let want_idr = force_idr.swap(false, Ordering::AcqRel) || frame_idx == 0;
-            frame_idx += 1;
+        let want_idr = force_idr.load(Ordering::Acquire) || frame_idx == 0;
+        let should_send = have_frame
+            && (has_new_damage || want_idr || last_sent.elapsed() >= keepalive_period);
 
-            encode_and_send(&mut backend, &mut nv12_frame, pts_90k, want_idr, &mut sender)?;
+        if should_send {
+            let pts_90k = start.elapsed().as_micros() as u64 * 90 / 1000;
+            let is_idr_req = force_idr.swap(false, Ordering::AcqRel) || frame_idx == 0;
+            frame_idx += 1;
+            last_sent = Instant::now();
+
+            let (enc_us, recv_us, send_us, bytes, idrs) =
+                encode_and_send(&mut backend, &mut nv12_frame, pts_90k, is_idr_req, &mut sender)?;
+            stat_encode_us += enc_us + recv_us;
+            stat_send_us += send_us;
+            stat_bytes += bytes;
+            stat_idrs += idrs;
+            stat_frames += 1;
+        }
+
+        let elapsed = stat_window_start.elapsed();
+        if elapsed >= Duration::from_secs(1) && stat_frames > 0 {
+            let secs = elapsed.as_secs_f64();
+            let avg_conv = (stat_convert_us as f64 / stat_pw_updates.max(1) as f64) / 1000.0;
+            let avg_enc = (stat_encode_us as f64 / stat_frames as f64) / 1000.0;
+            let avg_send = (stat_send_us as f64 / stat_frames as f64) / 1000.0;
+            let kbps = (stat_bytes as f64 * 8.0) / secs / 1000.0;
+            info!(
+                "Perf ({stat_frames}f, pw_updates={stat_pw_updates}): convert={avg_conv:.2}ms encode={avg_enc:.2}ms send={avg_send:.2}ms bitrate={kbps:.0}kbps idrs={stat_idrs}"
+            );
+            stat_window_start = Instant::now();
+            stat_frames = 0;
+            stat_pw_updates = 0;
+            stat_convert_us = 0;
+            stat_encode_us = 0;
+            stat_send_us = 0;
+            stat_bytes = 0;
+            stat_idrs = 0;
         }
 
         next_tick += frame_period;
@@ -202,9 +249,9 @@ fn open_vaapi_encoder(width: u32, height: u32, fps: u32) -> Result<EncoderBacken
         (*raw).time_base = ffi::AVRational { num: 1, den: 90_000 };
         (*raw).framerate = ffi::AVRational { num: fps as i32, den: 1 };
         (*raw).pix_fmt = ffi::AVPixelFormat::AV_PIX_FMT_VAAPI;
-        (*raw).bit_rate = 6_000_000;
-        (*raw).rc_max_rate = 6_000_000;
-        (*raw).rc_buffer_size = 750_000;
+        (*raw).bit_rate = 4_500_000;
+        (*raw).rc_max_rate = 4_500_000;
+        (*raw).rc_buffer_size = 562_500;
         (*raw).gop_size = (fps * 10) as i32;
         (*raw).max_b_frames = 0;
         (*raw).hw_frames_ctx = ffi::av_buffer_ref(hw_frames_ctx);
@@ -288,15 +335,19 @@ fn convert_to_nv12(
         Some((w, h, f, _)) if *w == src_w && *h == src_h && *f == raw.format
     );
     if need_new {
-        let ctx = SwsContext::get(
+        let mut ctx = SwsContext::get(
             src_pix,
             src_w,
             src_h,
             Pixel::NV12,
             dst_w,
             dst_h,
-            SwsFlags::FAST_BILINEAR,
+            SwsFlags::POINT,
         )?;
+        unsafe {
+            let opt_name = CString::new("threads").unwrap();
+            ffi::av_opt_set_int(ctx.as_mut_ptr() as *mut std::ffi::c_void, opt_name.as_ptr(), 4, 0);
+        }
         *sws_cache = Some((src_w, src_h, raw.format, ctx));
     }
 
@@ -328,7 +379,8 @@ fn encode_and_send(
     pts_90k: u64,
     want_idr: bool,
     sender: &mut TsRtpSender,
-) -> Result<()> {
+) -> Result<(u64, u64, u64, u64, u64)> {
+    let t_enc = Instant::now();
     match backend {
         EncoderBackend::Vaapi {
             enc,
@@ -362,7 +414,9 @@ fn encode_and_send(
                 }
             }
             enc.send_frame(&hw_frame)?;
-            drain_packets(enc, pts_90k, sender)?;
+            let enc_us = t_enc.elapsed().as_micros() as u64;
+            let (recv_us, send_us, bytes, idrs) = drain_packets(enc, pts_90k, sender)?;
+            Ok((enc_us, recv_us, send_us, bytes, idrs))
         }
         EncoderBackend::Software { enc } => {
             sw_frame.set_pts(Some(pts_90k as i64));
@@ -372,27 +426,42 @@ fn encode_and_send(
                 }
             }
             enc.send_frame(sw_frame)?;
-            drain_packets(enc, pts_90k, sender)?;
+            let enc_us = t_enc.elapsed().as_micros() as u64;
+            let (recv_us, send_us, bytes, idrs) = drain_packets(enc, pts_90k, sender)?;
+            Ok((enc_us, recv_us, send_us, bytes, idrs))
         }
     }
-    Ok(())
 }
 
 fn drain_packets(
     enc: &mut ffmpeg::encoder::Video,
     fallback_pts: u64,
     sender: &mut TsRtpSender,
-) -> Result<()> {
+) -> Result<(u64, u64, u64, u64)> {
     let mut pkt = ffmpeg::Packet::empty();
-    while enc.receive_packet(&mut pkt).is_ok() {
+    let mut total_bytes = 0u64;
+    let mut idrs = 0u64;
+    let mut recv_us = 0u64;
+    let mut send_us = 0u64;
+    loop {
+        let t_r = Instant::now();
+        let ok = enc.receive_packet(&mut pkt).is_ok();
+        recv_us += t_r.elapsed().as_micros() as u64;
+        if !ok {
+            break;
+        }
         if let Some(data) = pkt.data() {
             let pts = pkt.pts().map(|p| p.max(0) as u64).unwrap_or(fallback_pts);
             let is_idr = pkt.is_key();
             if is_idr {
+                idrs += 1;
                 debug!("Encoded IDR packet ({} bytes)", data.len());
             }
+            total_bytes += data.len() as u64;
+            let t_s = Instant::now();
             sender.send_h264_access_unit(data, pts, is_idr)?;
+            send_us += t_s.elapsed().as_micros() as u64;
         }
     }
-    Ok(())
+    Ok((recv_us, send_us, total_bytes, idrs))
 }
