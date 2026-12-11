@@ -187,6 +187,7 @@ pub async fn accept_and_negotiate(
     audio: bool,
     uibc_enabled: bool,
     crop: Option<CropRect>,
+    touch_output: Option<String>,
     events: mpsc::UnboundedSender<BackendEvent>,
 ) -> Result<(
     NegotiatedWfdSession,
@@ -307,7 +308,16 @@ pub async fn accept_and_negotiate(
                 } else {
                     let uibc_port = cap.port.unwrap_or(uibc::DEFAULT_UIBC_PORT);
                     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-                    match uibc::spawn_uibc_listener(uibc_port, 1920, 1080, crop, stop_rx).await {
+                    match uibc::spawn_uibc_listener(
+                        uibc_port,
+                        1920,
+                        1080,
+                        crop,
+                        touch_output,
+                        stop_rx,
+                    )
+                    .await
+                    {
                         Ok(()) => {
                             uibc_stop_tx = Some(stop_tx);
                             info!("UIBC touch receive enabled on port {uibc_port}");

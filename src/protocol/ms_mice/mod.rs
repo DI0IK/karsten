@@ -165,8 +165,9 @@ impl SinkBackend for MsMiceBackend {
         let audio = params.audio;
         let touch = params.touch;
         let crop = params.crop;
+        let touch_output = params.touch_output.map(str::to_string);
         let rtsp_fut = tokio::spawn(async move {
-            rtsp::accept_and_negotiate(audio, touch, crop, rtsp_events).await
+            rtsp::accept_and_negotiate(audio, touch, crop, touch_output, rtsp_events).await
         });
 
         let mut tcp = TcpStream::connect((ip, port))

@@ -91,6 +91,7 @@ pub struct ConnectParams<'a> {
     pub audio: bool,
     pub touch: bool,
     pub crop: Option<CropRect>,
+    pub touch_output: Option<&'a str>,
 }
 
 /// Extensible protocol backend trait (Miracast P2P, MS-MICE, Chromecast, AirPlay).

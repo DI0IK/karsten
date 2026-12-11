@@ -349,6 +349,15 @@ impl Daemon {
             }
         });
 
+        let touch_output = match &mode {
+            CaptureMode::Extend { .. }
+                if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() =>
+            {
+                Some(crate::capture::hyprland::HEADLESS_OUTPUT_NAME)
+            }
+            _ => None,
+        };
+
         let connect_fut = async {
             if matches!(mode, CaptureMode::Region) && touch {
                 let capture = self.compositor.start_capture(&mode).await?;
@@ -357,6 +366,7 @@ impl Daemon {
                     audio,
                     touch,
                     crop: capture.crop,
+                    touch_output,
                 };
                 match backend.connect(&sink.id, params, ev_tx).await {
                     Ok((target, ctrl_rx)) => Ok((capture, target, ctrl_rx)),
@@ -373,6 +383,7 @@ impl Daemon {
                     audio,
                     touch,
                     crop: None,
+                    touch_output,
                 };
                 let (capture_res, connect_res) = tokio::join!(
                     self.compositor.start_capture(&mode),

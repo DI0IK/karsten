@@ -5,7 +5,8 @@ use tracing::{info, warn};
 use crate::capture::{CaptureSession, CompositorBackend, portal};
 use crate::types::{CaptureMode, CropRect};
 
-const HEADLESS_OUTPUT_NAME: &str = "karsten-ext";
+pub const HEADLESS_OUTPUT_NAME: &str = "karsten-ext";
+pub const UIBC_TOUCH_DEVICE_NAME: &str = "karsten-uibc-touch";
 
 fn format_extend_monitor_spec(width: u32, height: u32, fps: u32) -> String {
     format!("{HEADLESS_OUTPUT_NAME},{width}x{height}@{fps},auto-right,1")
@@ -15,6 +16,32 @@ fn format_hl_monitor_eval(width: u32, height: u32, fps: u32) -> String {
     format!(
         "hl.monitor({{ output = \"{HEADLESS_OUTPUT_NAME}\", mode = \"{width}x{height}@{fps}\", position = \"auto-right\", scale = 1 }})"
     )
+}
+
+fn format_hl_device_output_eval(device_name: &str, output_name: &str) -> String {
+    format!("hl.device({{ name = \"{device_name}\", output = \"{output_name}\" }})")
+}
+
+/// Bind the virtual UIBC touchscreen device to a specific Hyprland output (or `"[[Auto]]"`).
+pub async fn bind_touch_device_to_output(output_name: &str) {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        return;
+    }
+    let eval_expr = format_hl_device_output_eval(UIBC_TOUCH_DEVICE_NAME, output_name);
+    let eval_ok = Command::new("hyprctl")
+        .args(["eval", &eval_expr])
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !eval_ok {
+        let key = format!("device[{UIBC_TOUCH_DEVICE_NAME}]:output");
+        let _ = Command::new("hyprctl")
+            .args(["keyword", &key, output_name])
+            .status()
+            .await;
+    }
 }
 
 fn remove_headless_output_sync() {
@@ -162,6 +189,10 @@ mod tests {
         assert_eq!(
             format_hl_monitor_eval(1920, 1080, 60),
             "hl.monitor({ output = \"karsten-ext\", mode = \"1920x1080@60\", position = \"auto-right\", scale = 1 })"
+        );
+        assert_eq!(
+            format_hl_device_output_eval("karsten-uibc-touch", "karsten-ext"),
+            "hl.device({ name = \"karsten-uibc-touch\", output = \"karsten-ext\" })"
         );
     }
 }

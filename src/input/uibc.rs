@@ -183,6 +183,7 @@ pub async fn spawn_uibc_listener(
     stream_w: u32,
     stream_h: u32,
     crop: Option<CropRect>,
+    touch_output: Option<String>,
     mut stop_rx: oneshot::Receiver<()>,
 ) -> Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port)).await?;
@@ -204,6 +205,7 @@ pub async fn spawn_uibc_listener(
                             info!("Miracast sink connected UIBC from {addr}");
                             let mut client_shutdown = shutdown_tx.subscribe();
                             let shutdown_on_perm_err = shutdown_tx.clone();
+                            let output_name = touch_output.clone();
                             tokio::spawn(async move {
                                 if let Err(e) = handle_uibc_client(
                                     stream,
@@ -211,6 +213,7 @@ pub async fn spawn_uibc_listener(
                                     stream_w,
                                     stream_h,
                                     crop,
+                                    output_name,
                                     &mut client_shutdown,
                                 )
                                 .await
@@ -242,6 +245,7 @@ async fn handle_uibc_client(
     stream_w: u32,
     stream_h: u32,
     crop: Option<CropRect>,
+    touch_output: Option<String>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     if *shutdown_rx.borrow() {
@@ -260,6 +264,10 @@ async fn handle_uibc_client(
         None => (stream_w, stream_h),
     };
     send_touch_cmd(&mut inputd, &TouchCommand::Configure { width: cfg_w, height: cfg_h }).await?;
+    crate::capture::hyprland::bind_touch_device_to_output(
+        touch_output.as_deref().unwrap_or("[[Auto]]"),
+    )
+    .await;
 
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 1024];
@@ -396,7 +404,7 @@ mod tests {
         drop(probe);
 
         let (stop_tx, stop_rx) = oneshot::channel();
-        spawn_uibc_listener(port, 1920, 1080, None, stop_rx)
+        spawn_uibc_listener(port, 1920, 1080, None, None, stop_rx)
             .await
             .unwrap();
 
