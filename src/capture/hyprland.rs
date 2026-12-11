@@ -11,6 +11,12 @@ fn format_extend_monitor_spec(width: u32, height: u32, fps: u32) -> String {
     format!("{HEADLESS_OUTPUT_NAME},{width}x{height}@{fps},auto-right,1")
 }
 
+fn format_hl_monitor_eval(width: u32, height: u32, fps: u32) -> String {
+    format!(
+        "hl.monitor({{ output = \"{HEADLESS_OUTPUT_NAME}\", mode = \"{width}x{height}@{fps}\", position = \"auto-right\", scale = 1 }})"
+    )
+}
+
 fn remove_headless_output_sync() {
     let _ = std::process::Command::new("hyprctl")
         .args(["output", "remove", HEADLESS_OUTPUT_NAME])
@@ -76,11 +82,21 @@ impl CompositorBackend for HyprlandBackend {
                 }
                 let guard = HeadlessOutputGuard { active: true };
 
-                let mon_spec = format_extend_monitor_spec(*width, *height, *fps);
-                let _ = Command::new("hyprctl")
-                    .args(["keyword", "monitor", &mon_spec])
+                let eval_expr = format_hl_monitor_eval(*width, *height, *fps);
+                let eval_ok = Command::new("hyprctl")
+                    .args(["eval", &eval_expr])
                     .status()
-                    .await;
+                    .await
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+
+                if !eval_ok {
+                    let mon_spec = format_extend_monitor_spec(*width, *height, *fps);
+                    let _ = Command::new("hyprctl")
+                        .args(["keyword", "monitor", &mon_spec])
+                        .status()
+                        .await;
+                }
 
                 // Small delay so xdg-desktop-portal-hyprland sees the new output
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -142,6 +158,10 @@ mod tests {
         assert_eq!(
             format_extend_monitor_spec(1920, 1080, 60),
             "karsten-ext,1920x1080@60,auto-right,1"
+        );
+        assert_eq!(
+            format_hl_monitor_eval(1920, 1080, 60),
+            "hl.monitor({ output = \"karsten-ext\", mode = \"1920x1080@60\", position = \"auto-right\", scale = 1 })"
         );
     }
 }
