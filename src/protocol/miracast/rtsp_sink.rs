@@ -13,6 +13,7 @@ use super::rtsp_codec::{RtspMessage, format_request, format_response, read_rtsp_
 pub struct NegotiatedSinkSession {
     pub peer_ip: IpAddr,
     pub rtp_port: u16,
+    pub uibc_port: Option<u16>,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -121,6 +122,7 @@ pub async fn connect_and_negotiate(
 
     // M3: Respond to Source GET_PARAMETER; M4: SET_PARAMETER; M5: SET_PARAMETER trigger SETUP
     let mut presentation_url = format!("rtsp://{peer_ip}/wfd1.0/streamid=0");
+    let mut uibc_port: Option<u16> = None;
     loop {
         let msg = tokio::time::timeout(read_timeout, read_rtsp_message(&mut reader))
             .await
@@ -142,6 +144,10 @@ pub async fn connect_and_negotiate(
                     "SET_PARAMETER" => {
                         if let Some(url) = parse_presentation_url(&body) {
                             presentation_url = url;
+                        }
+                        if let Some(port) = crate::input::uibc::parse_uibc_m4_port(&body) {
+                            info!("Source enabled UIBC on port {port}");
+                            uibc_port = Some(port);
                         }
                         let resp = format_response(200, "OK", cseq, &[], "");
                         write_all(&mut write_half, &resp).await?;
@@ -288,6 +294,7 @@ pub async fn connect_and_negotiate(
         NegotiatedSinkSession {
             peer_ip,
             rtp_port,
+            uibc_port,
             width: 1920,
             height: 1080,
             fps: 60,
@@ -317,7 +324,10 @@ fn build_m3_response(query_body: &str, rtp_port: u16) -> String {
                 lines.push("wfd_coupled_sink: 00 none".to_string());
             }
             "wfd_uibc_capability" => {
-                lines.push("wfd_uibc_capability: none".to_string());
+                lines.push(
+                    "wfd_uibc_capability: input_category_list=GENERIC; generic_cap_list=Mouse, Keyboard, SingleTouch; hidc_cap_list=none; port=none"
+                        .to_string(),
+                );
             }
             "wfd_content_protection" => {
                 lines.push("wfd_content_protection: none".to_string());
@@ -358,9 +368,13 @@ mod tests {
 
     #[tokio::test]
     async fn m3_response_contains_rtp_port() {
-        let resp = build_m3_response("wfd_video_formats\r\nwfd_client_rtp_ports\r\n", 24500);
+        let resp = build_m3_response(
+            "wfd_video_formats\r\nwfd_client_rtp_ports\r\nwfd_uibc_capability\r\n",
+            24500,
+        );
         assert!(resp.contains("wfd_video_formats:"));
         assert!(resp.contains("RTP/AVP/UDP;unicast 24500 0 mode=play"));
+        assert!(resp.contains("wfd_uibc_capability: input_category_list=GENERIC"));
         assert_eq!(rtsp::parse_client_rtp_port(&resp), Some(24500));
     }
 }

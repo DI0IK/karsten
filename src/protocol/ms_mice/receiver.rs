@@ -202,6 +202,7 @@ impl ReceiverBackend for MsMiceReceiver {
                 peer_name: sess.peer_name,
                 peer_ip: rtsp_sess.peer_ip,
                 rtp_port: rtsp_sess.rtp_port,
+                uibc_port: rtsp_sess.uibc_port,
                 width: rtsp_sess.width,
                 height: rtsp_sess.height,
                 fps: rtsp_sess.fps,

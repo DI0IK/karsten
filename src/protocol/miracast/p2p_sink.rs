@@ -152,6 +152,7 @@ impl ReceiverBackend for MiracastSinkBackend {
                                                 peer_name,
                                                 peer_ip: sess.peer_ip,
                                                 rtp_port: sess.rtp_port,
+                                                uibc_port: sess.uibc_port,
                                                 width: sess.width,
                                                 height: sess.height,
                                                 fps: sess.fps,

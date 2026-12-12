@@ -9,10 +9,14 @@ use anyhow::Result;
 use tracing::warn;
 use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
+
+use crate::input::uibc::{
+    UibcSender, encode_uibc_key_packet, encode_uibc_pointer_packet, encode_uibc_scroll_packet,
+};
 
 use self::audio::PipeWireAudioPlayback;
 use self::decode::{YuvFrame, run_demux_decode};
@@ -65,8 +69,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-pub fn run_viewer(port: u16, peer: Option<IpAddr>, title: String) -> Result<()> {
+pub fn run_viewer(
+    port: u16,
+    peer: Option<IpAddr>,
+    title: String,
+    uibc_port: Option<u16>,
+) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
+    let uibc = match (peer, uibc_port) {
+        (Some(ip), Some(up)) => Some(UibcSender::connect(ip, up)),
+        _ => None,
+    };
     let playback = match PipeWireAudioPlayback::start() {
         Ok(p) => Some(p),
         Err(e) => {
@@ -95,10 +108,15 @@ pub fn run_viewer(port: u16, peer: Option<IpAddr>, title: String) -> Result<()> 
         title,
         frame_rx,
         stop: Arc::clone(&stop),
+        uibc,
         window: None,
         gpu: None,
         latest_frame: None,
         frame_dirty: false,
+        last_scale: (1.0, 1.0),
+        frame_size: (1920, 1080),
+        cursor_pos: None,
+        left_pressed: false,
     };
     let res = event_loop.run_app(&mut app);
 
@@ -127,10 +145,15 @@ struct ViewerApp {
     title: String,
     frame_rx: std::sync::mpsc::Receiver<YuvFrame>,
     stop: Arc<AtomicBool>,
+    uibc: Option<UibcSender>,
     window: Option<Arc<Window>>,
     gpu: Option<GpuState>,
     latest_frame: Option<YuvFrame>,
     frame_dirty: bool,
+    last_scale: (f32, f32),
+    frame_size: (u32, u32),
+    cursor_pos: Option<(f64, f64)>,
+    left_pressed: bool,
 }
 
 impl ViewerApp {
@@ -338,6 +361,8 @@ impl ViewerApp {
         } else {
             (1.0, win_aspect / vid_aspect)
         };
+        self.last_scale = (sx, sy);
+        self.frame_size = (frame.width, frame.height);
         gpu.queue
             .write_buffer(&gpu.uniform_buf, 0, bytemuck_f32(&[sx, sy]));
 
@@ -400,14 +425,66 @@ impl ApplicationHandler for ViewerApp {
                     gpu.surface.configure(&gpu.device, &gpu.config);
                 }
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed =>
-            {
-                let toggle_fs = matches!(
-                    event.logical_key,
-                    Key::Named(NamedKey::F11)
-                ) || matches!(event.logical_key.as_ref(), Key::Character("f" | "F"));
-                if toggle_fs {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_pos = Some((position.x, position.y));
+                if self.left_pressed
+                    && let Some(uibc) = self.uibc.as_ref()
+                    && let Some((x, y)) = self.map_cursor(position.x, position.y)
+                {
+                    uibc.send_packet(encode_uibc_pointer_packet(2, 0, x, y));
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.left_pressed = state == ElementState::Pressed;
+                if let Some(uibc) = self.uibc.as_ref()
+                    && let Some((cx, cy)) = self.cursor_pos
+                    && let Some((x, y)) = self.map_cursor(cx, cy)
+                {
+                    let ie_id = if state == ElementState::Pressed { 0 } else { 1 };
+                    uibc.send_packet(encode_uibc_pointer_packet(ie_id, 0, x, y));
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if let Some(uibc) = self.uibc.as_ref() {
+                    let (dx, dy) = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => ((x * 120.0) as i16, (y * 120.0) as i16),
+                        MouseScrollDelta::PixelDelta(p) => (p.x as i16, p.y as i16),
+                    };
+                    if dy != 0 {
+                        uibc.send_packet(encode_uibc_scroll_packet(true, dy));
+                    }
+                    if dx != 0 {
+                        uibc.send_packet(encode_uibc_scroll_packet(false, dx));
+                    }
+                }
+            }
+            WindowEvent::Touch(touch) => {
+                if let Some(uibc) = self.uibc.as_ref()
+                    && let Some((x, y)) = self.map_cursor(touch.location.x, touch.location.y)
+                {
+                    let ie_id = match touch.phase {
+                        TouchPhase::Started => 0,
+                        TouchPhase::Ended | TouchPhase::Cancelled => 1,
+                        TouchPhase::Moved => 2,
+                    };
+                    uibc.send_packet(encode_uibc_pointer_packet(
+                        ie_id,
+                        (touch.id & 0xFF) as u8,
+                        x,
+                        y,
+                    ));
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let is_pressed = event.state == ElementState::Pressed;
+                let toggle_fs = matches!(event.logical_key, Key::Named(NamedKey::F11))
+                    || (self.uibc.is_none()
+                        && matches!(event.logical_key.as_ref(), Key::Character("f" | "F")));
+                if is_pressed && toggle_fs {
                     if let Some(win) = self.window.as_ref() {
                         let fs = if win.fullscreen().is_some() {
                             None
@@ -416,10 +493,18 @@ impl ApplicationHandler for ViewerApp {
                         };
                         win.set_fullscreen(fs);
                     }
-                } else if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                } else if is_pressed
+                    && self.uibc.is_none()
+                    && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+                {
                     if let Some(win) = self.window.as_ref() {
                         win.set_fullscreen(None);
                     }
+                } else if let Some(uibc) = self.uibc.as_ref()
+                    && let Some(code) = key_to_uibc_code(&event.logical_key)
+                {
+                    let ie_id = if is_pressed { 3 } else { 4 };
+                    uibc.send_packet(encode_uibc_key_packet(ie_id, code, 0));
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -503,5 +588,88 @@ fn upload_r8(queue: &wgpu::Queue, tex: &wgpu::Texture, w: u32, h: u32, data: &[u
 fn bytemuck_f32(floats: &[f32]) -> &[u8] {
     unsafe {
         std::slice::from_raw_parts(floats.as_ptr() as *const u8, std::mem::size_of_val(floats))
+    }
+}
+
+impl ViewerApp {
+    fn map_cursor(&self, pos_x: f64, pos_y: f64) -> Option<(u16, u16)> {
+        let gpu = self.gpu.as_ref()?;
+        map_window_pos_to_frame(
+            pos_x,
+            pos_y,
+            gpu.config.width,
+            gpu.config.height,
+            self.last_scale.0,
+            self.last_scale.1,
+            self.frame_size.0,
+            self.frame_size.1,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_window_pos_to_frame(
+    pos_x: f64,
+    pos_y: f64,
+    win_w: u32,
+    win_h: u32,
+    sx: f32,
+    sy: f32,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<(u16, u16)> {
+    if win_w == 0 || win_h == 0 || sx <= 0.0 || sy <= 0.0 {
+        return None;
+    }
+    let ndc_x = (pos_x / win_w as f64) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (pos_y / win_h as f64) * 2.0;
+    let vx = ndc_x / sx as f64;
+    let vy = ndc_y / sy as f64;
+    if vx.abs() > 1.0 || vy.abs() > 1.0 {
+        return None;
+    }
+    let u = ((vx + 1.0) * 0.5).clamp(0.0, 1.0);
+    let v = ((1.0 - vy) * 0.5).clamp(0.0, 1.0);
+    Some((
+        (u * frame_w as f64).round().clamp(0.0, u16::MAX as f64) as u16,
+        (v * frame_h as f64).round().clamp(0.0, u16::MAX as f64) as u16,
+    ))
+}
+
+fn key_to_uibc_code(key: &Key) -> Option<u16> {
+    match key {
+        Key::Character(s) => s.chars().next().map(|c| c as u16),
+        Key::Named(named) => Some(match named {
+            NamedKey::Space => 0x0020,
+            NamedKey::Enter => 0xFF0D,
+            NamedKey::Backspace => 0xFF08,
+            NamedKey::Tab => 0xFF09,
+            NamedKey::Escape => 0xFF1B,
+            NamedKey::Home => 0xFF50,
+            NamedKey::ArrowLeft => 0xFF51,
+            NamedKey::ArrowUp => 0xFF52,
+            NamedKey::ArrowRight => 0xFF53,
+            NamedKey::ArrowDown => 0xFF54,
+            NamedKey::End => 0xFF57,
+            NamedKey::Delete => 0xFFFF,
+            _ => return None,
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_window_pos_accounting_for_letterbox() {
+        // 1920x1080 video in 1920x1200 window -> sy = 1080/1200 = 0.9, 60px black bars top/bottom
+        let sy = 1080.0 / 1200.0;
+        assert_eq!(map_window_pos_to_frame(960.0, 20.0, 1920, 1200, 1.0, sy, 1920, 1080), None);
+        assert_eq!(
+            map_window_pos_to_frame(960.0, 600.0, 1920, 1200, 1.0, sy, 1920, 1080),
+            Some((960, 540))
+        );
     }
 }

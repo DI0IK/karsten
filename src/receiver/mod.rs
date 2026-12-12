@@ -27,6 +27,7 @@ pub enum ReceiverEvent {
         peer_name: String,
         peer_ip: IpAddr,
         rtp_port: u16,
+        uibc_port: Option<u16>,
         width: u32,
         height: u32,
         fps: u32,

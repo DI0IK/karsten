@@ -104,6 +104,8 @@ pub enum Command {
         peer: Option<IpAddr>,
         #[arg(long, default_value = "Wireless Display")]
         title: String,
+        #[arg(long)]
+        uibc_port: Option<u16>,
     },
 }
 
@@ -293,8 +295,13 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             Response::Error { message } => bail!("{message}"),
             other => bail!("Unexpected response: {other:?}"),
         },
-        Command::Viewer { port, peer, title } => {
-            crate::viewer::run_viewer(port, peer, title)?;
+        Command::Viewer {
+            port,
+            peer,
+            title,
+            uibc_port,
+        } => {
+            crate::viewer::run_viewer(port, peer, title, uibc_port)?;
         }
     }
     Ok(())

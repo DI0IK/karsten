@@ -1,4 +1,5 @@
-use std::net::SocketAddr;
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr, TcpStream as StdTcpStream};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -57,6 +58,115 @@ pub fn format_uibc_m4_params(port: u16) -> String {
         "wfd_uibc_capability: input_category_list=GENERIC; generic_cap_list=SingleTouch, MultiTouch; hidc_cap_list=none; port={port}\r\n\
          wfd_uibc_setting: enable\r\n"
     )
+}
+
+/// Parse UIBC TCP port from a Source M4 `SET_PARAMETER` body when `wfd_uibc_setting: enable` is set.
+pub fn parse_uibc_m4_port(body: &str) -> Option<u16> {
+    let mut enabled = false;
+    let mut port = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("wfd_uibc_setting:") {
+            enabled = rest.trim().eq_ignore_ascii_case("enable");
+        } else if trimmed.starts_with("wfd_uibc_capability:") {
+            port = parse_uibc_capability(trimmed).and_then(|c| c.port);
+        }
+    }
+    if enabled { port } else { None }
+}
+
+fn wrap_uibc_generic_ie(ie_id: u8, ie_data: &[u8]) -> Vec<u8> {
+    let ie_len = ie_data.len() as u16;
+    let total_len = 4u16 + 3u16 + ie_len;
+    let mut pkt = Vec::with_capacity(total_len as usize);
+    // WFD Spec Table 4-11: ver=0, T=0, input_category=GENERIC (0)
+    pkt.push(0x00);
+    pkt.push(0x00);
+    pkt.extend_from_slice(&total_len.to_be_bytes());
+    pkt.push(ie_id);
+    pkt.extend_from_slice(&ie_len.to_be_bytes());
+    pkt.extend_from_slice(ie_data);
+    pkt
+}
+
+/// Encode a WFD UIBC Generic pointer/touch packet (`ie_id`: 0=Down, 1=Up, 2=Move).
+pub fn encode_uibc_pointer_packet(ie_id: u8, pointer_id: u8, x: u16, y: u16) -> Vec<u8> {
+    let mut ie_data = [0u8; 6];
+    ie_data[0] = 1; // num_pointers = 1
+    ie_data[1] = pointer_id;
+    ie_data[2..4].copy_from_slice(&x.to_be_bytes());
+    ie_data[4..6].copy_from_slice(&y.to_be_bytes());
+    wrap_uibc_generic_ie(ie_id, &ie_data)
+}
+
+/// Encode a WFD UIBC Generic key packet (`ie_id`: 3=KeyDown, 4=KeyUp).
+pub fn encode_uibc_key_packet(ie_id: u8, key_code1: u16, key_code2: u16) -> Vec<u8> {
+    let mut ie_data = [0u8; 5];
+    ie_data[0] = 0; // reserved
+    ie_data[1..3].copy_from_slice(&key_code1.to_be_bytes());
+    ie_data[3..5].copy_from_slice(&key_code2.to_be_bytes());
+    wrap_uibc_generic_ie(ie_id, &ie_data)
+}
+
+/// Encode a WFD UIBC Generic scroll packet (`vertical`: 6=VScroll, 7=HScroll).
+pub fn encode_uibc_scroll_packet(vertical: bool, amount: i16) -> Vec<u8> {
+    let ie_id = if vertical { 6 } else { 7 };
+    wrap_uibc_generic_ie(ie_id, &amount.to_be_bytes())
+}
+
+/// Non-blocking UIBC TCP client used by `karsten viewer` to forward input to the Source.
+pub struct UibcSender {
+    tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl UibcSender {
+    pub fn connect(peer_ip: IpAddr, port: u16) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(128);
+        let thread = std::thread::Builder::new()
+            .name("karsten-uibc-tx".into())
+            .spawn(move || {
+                let addr = SocketAddr::new(peer_ip, port);
+                let mut stream = match StdTcpStream::connect_timeout(&addr, Duration::from_secs(3))
+                {
+                    Ok(s) => {
+                        let _ = s.set_nodelay(true);
+                        info!("Connected UIBC input channel to {addr}");
+                        s
+                    }
+                    Err(e) => {
+                        warn!("Failed to connect UIBC input channel to {addr}: {e}");
+                        return;
+                    }
+                };
+                while let Ok(pkt) = rx.recv() {
+                    if let Err(e) = stream.write_all(&pkt) {
+                        debug!("UIBC write failed ({addr}): {e}");
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            tx: Some(tx),
+            thread,
+        }
+    }
+
+    pub fn send_packet(&self, pkt: Vec<u8>) {
+        if let Some(tx) = self.tx.as_ref() {
+            let _ = tx.try_send(pkt);
+        }
+    }
+}
+
+impl Drop for UibcSender {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,5 +548,41 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(rebound, "UIBC port {port} stayed open after stop_tx");
+    }
+
+    #[test]
+    fn roundtrip_encode_decode_pointer_packet() {
+        let pkt = encode_uibc_pointer_packet(0, 1, 1234, 567);
+        let (consumed, ev) = decode_uibc_packet(&pkt).unwrap();
+        assert_eq!(consumed, pkt.len());
+        assert_eq!(
+            ev,
+            Some(UibcGenericEvent::TouchDown(vec![TouchContact {
+                pointer_id: 1,
+                x: 1234,
+                y: 567
+            }]))
+        );
+    }
+
+    #[test]
+    fn encode_key_and_scroll_packets_layout() {
+        let key_pkt = encode_uibc_key_packet(3, 0x0041, 0);
+        assert_eq!(key_pkt, vec![0x00, 0x00, 0x00, 12, 3, 0x00, 5, 0, 0x00, 0x41, 0x00, 0x00]);
+
+        let scroll_pkt = encode_uibc_scroll_packet(true, -120);
+        assert_eq!(scroll_pkt[..7], [0x00, 0x00, 0x00, 9, 6, 0x00, 2]);
+        assert_eq!(i16::from_be_bytes([scroll_pkt[7], scroll_pkt[8]]), -120);
+    }
+
+    #[test]
+    fn parse_m4_uibc_port_requires_enable() {
+        let enabled = "wfd_uibc_capability: input_category_list=GENERIC; generic_cap_list=SingleTouch; hidc_cap_list=none; port=19001\r\n\
+                       wfd_uibc_setting: enable\r\n";
+        assert_eq!(parse_uibc_m4_port(enabled), Some(19001));
+
+        let disabled = "wfd_uibc_capability: input_category_list=GENERIC; port=19001\r\n\
+                        wfd_uibc_setting: disable\r\n";
+        assert_eq!(parse_uibc_m4_port(disabled), None);
     }
 }

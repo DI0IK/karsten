@@ -307,14 +307,15 @@ impl ReceiverSupervisor {
                 peer_name,
                 peer_ip,
                 rtp_port,
+                uibc_port,
                 width,
                 height,
                 fps,
             } => {
                 info!(
-                    "Receiver session ready: {peer_name} ({peer_ip}:{rtp_port}, {width}x{height}@{fps})"
+                    "Receiver session ready: {peer_name} ({peer_ip}:{rtp_port}, uibc={uibc_port:?}, {width}x{height}@{fps})"
                 );
-                match spawn_viewer(rtp_port, peer_ip, &peer_name) {
+                match spawn_viewer(rtp_port, peer_ip, &peer_name, uibc_port) {
                     Ok(mut child) => {
                         let (kill_tx, mut kill_rx) = oneshot::channel();
                         {
@@ -379,7 +380,12 @@ impl ReceiverSupervisor {
     }
 }
 
-fn spawn_viewer(rtp_port: u16, peer_ip: IpAddr, peer_name: &str) -> Result<Child> {
+fn spawn_viewer(
+    rtp_port: u16,
+    peer_ip: IpAddr,
+    peer_name: &str,
+    uibc_port: Option<u16>,
+) -> Result<Child> {
     let exe = std::env::current_exe().unwrap_or_else(|_| "karsten".into());
     let karsten_bin = exe
         .parent()
@@ -387,16 +393,22 @@ fn spawn_viewer(rtp_port: u16, peer_ip: IpAddr, peer_name: &str) -> Result<Child
         .filter(|p| p.exists())
         .unwrap_or_else(|| "karsten".into());
 
+    let mut args = vec![
+        "viewer".to_string(),
+        "--port".to_string(),
+        rtp_port.to_string(),
+        "--peer".to_string(),
+        peer_ip.to_string(),
+        "--title".to_string(),
+        peer_name.to_string(),
+    ];
+    if let Some(port) = uibc_port {
+        args.push("--uibc-port".to_string());
+        args.push(port.to_string());
+    }
+
     let child = tokio::process::Command::new(karsten_bin)
-        .args([
-            "viewer",
-            "--port",
-            &rtp_port.to_string(),
-            "--peer",
-            &peer_ip.to_string(),
-            "--title",
-            peer_name,
-        ])
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
