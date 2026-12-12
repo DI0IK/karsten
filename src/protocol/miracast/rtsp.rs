@@ -45,9 +45,22 @@ pub async fn accept_and_negotiate(
     mpsc::UnboundedReceiver<MediaControl>,
     tokio::sync::oneshot::Sender<()>,
 )> {
-    let listener = TcpListener::bind("0.0.0.0:7236")
-        .await
-        .context("Failed to bind RTSP server on 0.0.0.0:7236")?;
+    let mut listener_opt = None;
+    for attempt in 0..5 {
+        match TcpListener::bind("0.0.0.0:7236").await {
+            Ok(l) => {
+                listener_opt = Some(l);
+                break;
+            }
+            Err(e) if attempt < 4 && e.kind() == std::io::ErrorKind::AddrInUse => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => {
+                return Err(e).context("Failed to bind RTSP server on 0.0.0.0:7236");
+            }
+        }
+    }
+    let listener = listener_opt.context("Failed to bind RTSP server on 0.0.0.0:7236")?;
     info!("Listening for Miracast RTSP sink on 0.0.0.0:7236");
 
     let (stream, addr): (TcpStream, SocketAddr) = tokio::time::timeout(
@@ -56,6 +69,7 @@ pub async fn accept_and_negotiate(
     )
     .await
     .context("Timed out waiting for sink to connect to RTSP port 7236")??;
+    drop(listener);
 
     let peer_ip = addr.ip();
     info!("Miracast sink connected from {addr}");
