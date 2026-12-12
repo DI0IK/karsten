@@ -11,6 +11,8 @@ use tracing::{debug, info, warn};
 
 pub const PLAYBACK_SAMPLE_RATE: u32 = 48_000;
 pub const PLAYBACK_CHANNELS: u32 = 2;
+/// 50 ms jitter buffer prefill before starting/resuming playback.
+const PREFILL_FLOATS: usize = (PLAYBACK_SAMPLE_RATE as usize / 20) * (PLAYBACK_CHANNELS as usize);
 
 pub type SharedPlaybackBuffer = Arc<Mutex<VecDeque<f32>>>;
 
@@ -109,6 +111,7 @@ fn run_pw_playback_loop(
 
     let stream = pw::stream::StreamRc::new(core, "karsten-viewer-audio", props)?;
     let mut ready_tx = Some(ready_tx);
+    let mut primed = false;
 
     let _listener = stream
         .add_local_listener_with_user_data(())
@@ -145,12 +148,22 @@ fn run_pw_playback_loop(
 
             let mut written = 0usize;
             if let Ok(mut q) = samples.try_lock() {
-                let avail = q.len().min(float_count);
-                for (i, sample) in q.drain(..avail).enumerate() {
-                    let off = i * 4;
-                    slice[off..off + 4].copy_from_slice(&sample.to_le_bytes());
+                if !primed {
+                    if q.len() >= PREFILL_FLOATS {
+                        primed = true;
+                    }
                 }
-                written = avail * 4;
+                if primed {
+                    let avail = q.len().min(float_count);
+                    for (i, sample) in q.drain(..avail).enumerate() {
+                        let off = i * 4;
+                        slice[off..off + 4].copy_from_slice(&sample.to_le_bytes());
+                    }
+                    written = avail * 4;
+                    if q.is_empty() && avail < float_count {
+                        primed = false;
+                    }
+                }
             }
             if written < byte_len {
                 slice[written..byte_len].fill(0);
