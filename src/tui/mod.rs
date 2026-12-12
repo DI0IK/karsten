@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::cli::{ensure_daemon, send_request};
 use crate::ipc::{DaemonEvent, Request, Response};
-use crate::types::{CaptureMode, CastState, PairingMode, SinkInfo};
+use crate::types::{CaptureMode, CastState, PairingMode, SinkInfo, SinkProtocol};
 
 struct App {
     sinks: Vec<SinkInfo>,
@@ -242,7 +242,7 @@ async fn event_loop(
                     }
                     KeyCode::Enter => {
                         if let Some(sink) = app.sinks.get(app.selected).cloned() {
-                            if sink.pairing_mode == PairingMode::PbcOnly {
+                            if sink.protocol == SinkProtocol::Chromecast {
                                 let mode = app.current_mode();
                                 let audio = app.audio;
                                 let touch = app.touch;
@@ -369,7 +369,10 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
                 "Enter PIN for {} (leave blank for Push-Button):",
                 modal.sink.name
             ),
-            PairingMode::PbcOnly => format!("Press Enter to connect to {}:", modal.sink.name),
+            PairingMode::PbcOnly => format!(
+                "Press Enter for Push-Button, or enter PIN for {}:",
+                modal.sink.name
+            ),
         };
         let prompt = Paragraph::new(format!("{hint}\n\n> {}_", modal.input))
             .block(Block::default().borders(Borders::ALL).title("Wi-Fi Display PIN"));

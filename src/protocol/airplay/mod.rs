@@ -39,12 +39,19 @@ impl AirPlayBackend {
     }
 
     fn to_sink_info(svc: &DiscoveredService) -> SinkInfo {
-        let pin_req = svc
+        let flags = svc
             .txt_get("flags")
-            .and_then(|f| u64::from_str_radix(f.trim_start_matches("0x"), 16).ok())
-            .map(|flags| (flags & 0x08) != 0) // Bit 3: PIN required
-            .unwrap_or(false)
-            || svc.txt_get("pw").map(|v| v == "1").unwrap_or(false);
+            .and_then(|f| u64::from_str_radix(f.trim_start_matches("0x"), 16).ok());
+        let pw = svc.txt_get("pw");
+        let pin_req = flags.is_some_and(|f| (f & 0x08) != 0) // Bit 3: PIN required
+            || pw.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let pairing_mode = if pin_req {
+            PairingMode::PinRequired
+        } else if flags.is_none() && pw.is_none() {
+            PairingMode::Unknown
+        } else {
+            PairingMode::PbcOnly
+        };
 
         let id = svc
             .txt_get("deviceid")
@@ -56,11 +63,7 @@ impl AirPlayBackend {
             id,
             name: svc.instance_name.clone(),
             protocol: SinkProtocol::AirPlay,
-            pairing_mode: if pin_req {
-                PairingMode::PinRequired
-            } else {
-                PairingMode::PbcOnly
-            },
+            pairing_mode,
             is_group_owner: false,
             strength: 100,
         }

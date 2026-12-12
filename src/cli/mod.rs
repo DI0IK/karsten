@@ -246,19 +246,19 @@ async fn resolve_connect_pin(
         return Ok(pin);
     }
 
-    let pairing_mode = match send_request(&Request::ListSinks).await {
+    let (pairing_mode, protocol) = match send_request(&Request::ListSinks).await {
         Ok(Response::Sinks { sinks }) => sinks
             .into_iter()
             .find(|s| {
                 s.id.eq_ignore_ascii_case(target.trim())
                     || s.name.eq_ignore_ascii_case(target.trim())
             })
-            .map(|s| s.pairing_mode)
-            .unwrap_or(PairingMode::Unknown),
-        _ => PairingMode::Unknown,
+            .map(|s| (s.pairing_mode, Some(s.protocol)))
+            .unwrap_or((PairingMode::Unknown, None)),
+        _ => (PairingMode::Unknown, None),
     };
 
-    if pairing_mode == PairingMode::PbcOnly {
+    if protocol == Some(crate::types::SinkProtocol::Chromecast) {
         return Ok(None);
     }
 

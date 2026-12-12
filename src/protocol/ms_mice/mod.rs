@@ -44,19 +44,16 @@ impl MsMiceBackend {
     }
 
     fn to_sink_info(svc: &DiscoveredService) -> SinkInfo {
-        let pin_req = svc
-            .txt_get("pin")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let pairing_mode = match svc.txt_get("pin") {
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("true") => PairingMode::PinRequired,
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => PairingMode::PbcOnly,
+            _ => PairingMode::Unknown,
+        };
         SinkInfo {
             id: svc.fullname.clone(),
             name: svc.instance_name.clone(),
             protocol: SinkProtocol::MsMice,
-            pairing_mode: if pin_req {
-                PairingMode::PinRequired
-            } else {
-                PairingMode::PbcOnly
-            },
+            pairing_mode,
             is_group_owner: false,
             strength: 100,
         }

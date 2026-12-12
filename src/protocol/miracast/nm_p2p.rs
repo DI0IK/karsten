@@ -190,8 +190,8 @@ impl NmP2pClient {
             return PairingMode::Unknown;
         };
         let has_pbc = (cm & 0x0080) != 0;
-        // 0x0008 = Display (sink displays PIN), 0x0100 = Keypad
-        let has_pin = (cm & 0x0108) != 0;
+        // 0x0004 = Label, 0x0008 = Display (sink displays PIN), 0x0100 = Keypad
+        let has_pin = (cm & 0x010c) != 0;
         match (has_pin, has_pbc) {
             (false, true) => PairingMode::PbcOnly,
             (true, false) => PairingMode::PinRequired,
@@ -437,8 +437,10 @@ mod tests {
     fn maps_wps_config_methods_to_pairing_mode() {
         assert_eq!(NmP2pClient::pairing_mode_from_wps(None), PairingMode::Unknown);
         assert_eq!(NmP2pClient::pairing_mode_from_wps(Some(0x0080)), PairingMode::PbcOnly);
+        assert_eq!(NmP2pClient::pairing_mode_from_wps(Some(0x0004)), PairingMode::PinRequired);
         assert_eq!(NmP2pClient::pairing_mode_from_wps(Some(0x0008)), PairingMode::PinRequired);
         assert_eq!(NmP2pClient::pairing_mode_from_wps(Some(0x0100)), PairingMode::PinRequired);
+        assert_eq!(NmP2pClient::pairing_mode_from_wps(Some(0x0084)), PairingMode::PinOrPbc);
         assert_eq!(NmP2pClient::pairing_mode_from_wps(Some(0x0188)), PairingMode::PinOrPbc);
     }
 }
