@@ -66,18 +66,29 @@ pub async fn http_exchange(
     }
     stream.flush().await?;
 
+    const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+    const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+    let io_timeout = std::time::Duration::from_secs(10);
+
     let mut raw = Vec::new();
     let mut tmp = [0u8; 4096];
     let header_end;
     loop {
-        let n = stream.read(&mut tmp).await.context("AirPlay HTTP EOF")?;
+        let n = tokio::time::timeout(io_timeout, stream.read(&mut tmp))
+            .await
+            .context("AirPlay HTTP header read timed out")?
+            .context("AirPlay HTTP EOF")?;
         if n == 0 {
             bail!("AirPlay connection closed");
         }
+        let search_start = raw.len().saturating_sub(3);
         raw.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = pos + 4;
+        if let Some(rel) = raw[search_start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = search_start + rel + 4;
             break;
+        }
+        if raw.len() > MAX_HTTP_HEADER_BYTES {
+            bail!("AirPlay HTTP response headers exceeded {MAX_HTTP_HEADER_BYTES} bytes");
         }
     }
 
@@ -100,16 +111,24 @@ pub async fn http_exchange(
             }
         })
         .unwrap_or(0);
+    if content_len > MAX_HTTP_BODY_BYTES {
+        bail!("AirPlay HTTP Content-Length {content_len} exceeds {MAX_HTTP_BODY_BYTES} bytes");
+    }
+    let total_needed = header_end
+        .checked_add(content_len)
+        .context("AirPlay HTTP Content-Length overflow")?;
 
-    while raw.len() < header_end + content_len {
-        let n = stream.read(&mut tmp).await?;
+    while raw.len() < total_needed {
+        let n = tokio::time::timeout(io_timeout, stream.read(&mut tmp))
+            .await
+            .context("AirPlay HTTP body read timed out")??;
         if n == 0 {
             break;
         }
         raw.extend_from_slice(&tmp[..n]);
     }
 
-    let resp_body = raw[header_end..(header_end + content_len).min(raw.len())].to_vec();
+    let resp_body = raw[header_end..total_needed.min(raw.len())].to_vec();
     Ok((status, resp_body))
 }
 

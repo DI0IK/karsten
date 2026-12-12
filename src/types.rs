@@ -144,6 +144,11 @@ pub enum CastState {
         resolution: String,
         encoder: String,
     },
+    Receiving {
+        peer_name: String,
+        protocol: SinkProtocol,
+        stage: String,
+    },
     Error { message: String },
 }
 
@@ -175,6 +180,15 @@ impl std::fmt::Display for CastState {
                     protocol.short_label()
                 )
             }
+            Self::Receiving {
+                peer_name,
+                protocol,
+                stage,
+            } => write!(
+                f,
+                "Receiving [{}] from {peer_name} ({stage})",
+                protocol.short_label()
+            ),
             Self::Error { message } => write!(f, "Error: {message}"),
         }
     }

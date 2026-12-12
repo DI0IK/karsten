@@ -7,7 +7,8 @@ use tokio::net::{TcpListener, UnixStream};
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, info, warn};
 
-use crate::input::{TouchCommand, inputd_socket_path};
+use crate::input::TouchCommand;
+use crate::sysd::ipc::{SysRequest, sysd_socket_path};
 use crate::types::CropRect;
 
 pub const DEFAULT_UIBC_PORT: u16 = 19001;
@@ -85,7 +86,11 @@ pub fn decode_uibc_packet(buf: &[u8]) -> Option<(usize, Option<UibcGenericEvent>
     // Bytes 2..4: Length (u16 BE, total packet length including 4-byte header)
     let input_category = buf[1] & 0x0F;
     let total_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-    if total_len < 4 || buf.len() < total_len {
+    if total_len < 4 {
+        // Malformed header; consume 4 bytes to avoid permanently wedging the stream.
+        return Some((4, None));
+    }
+    if buf.len() < total_len {
         return None;
     }
 
@@ -101,7 +106,9 @@ pub fn decode_uibc_packet(buf: &[u8]) -> Option<(usize, Option<UibcGenericEvent>
     }
     let ie_id = body[0];
     let ie_len = u16::from_be_bytes([body[1], body[2]]) as usize;
-    let ie_data = body.get(3..3 + ie_len)?;
+    let Some(ie_data) = body.get(3..3 + ie_len) else {
+        return Some((total_len, None));
+    };
 
     let ev = match ie_id {
         0..=2 => {
@@ -157,9 +164,9 @@ pub fn map_uibc_coords(
     }
 }
 
-/// Verify that `karsten-inputd` is reachable and we have permission to connect.
+/// Verify that `karsten-sysd` is reachable and we have permission to connect.
 pub async fn check_inputd_available() -> Result<()> {
-    let sock_path = inputd_socket_path();
+    let sock_path = sysd_socket_path();
     let res = tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(&sock_path))
         .await
         .map_err(|_| anyhow::anyhow!("Timed out connecting to {}", sock_path.display()))?;
@@ -251,10 +258,10 @@ async fn handle_uibc_client(
     if *shutdown_rx.borrow() {
         return Ok(());
     }
-    let sock_path = inputd_socket_path();
+    let sock_path = sysd_socket_path();
     let mut inputd = UnixStream::connect(&sock_path).await.map_err(|e| {
         anyhow::anyhow!(
-            "Failed to connect to karsten-inputd at {}: {e}",
+            "Failed to connect to karsten-sysd at {}: {e}",
             sock_path.display()
         )
     })?;
@@ -283,6 +290,10 @@ async fn handle_uibc_client(
             res = tcp.read(&mut tmp) => res?,
         };
         if n == 0 {
+            break;
+        }
+        if buf.len() + n > 64 * 1024 {
+            warn!("UIBC input buffer exceeded 64 KiB; closing client");
             break;
         }
         buf.extend_from_slice(&tmp[..n]);
@@ -340,7 +351,7 @@ async fn handle_uibc_client(
 }
 
 async fn send_touch_cmd(stream: &mut UnixStream, cmd: &TouchCommand) -> Result<()> {
-    let mut line = serde_json::to_string(cmd)?;
+    let mut line = serde_json::to_string(&SysRequest::Touch(*cmd))?;
     line.push('\n');
     stream.write_all(line.as_bytes()).await?;
     Ok(())

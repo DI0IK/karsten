@@ -57,6 +57,10 @@ impl Fmp4Muxer {
 
             let io_buf_size = 64 * 1024;
             let io_buf = ffi::av_malloc(io_buf_size) as *mut u8;
+            if io_buf.is_null() {
+                ffi::avformat_free_context(fmt_ctx);
+                anyhow::bail!("av_malloc failed for fMP4 AVIO buffer");
+            }
             let broadcaster_ptr = Box::into_raw(Box::new(broadcaster));
             // FFmpeg 6 uses *mut u8 and FFmpeg 7 uses *const u8 for write_packet;
             // both have identical C ABI and avio_write_cb only reads from `buf`.
@@ -72,6 +76,7 @@ impl Fmp4Muxer {
                 None,
             );
             if avio_ctx.is_null() {
+                ffi::av_free(io_buf as *mut std::ffi::c_void);
                 let _ = Box::from_raw(broadcaster_ptr);
                 ffi::avformat_free_context(fmt_ctx);
                 anyhow::bail!("avio_alloc_context failed");
@@ -79,8 +84,16 @@ impl Fmp4Muxer {
             (*fmt_ctx).pb = avio_ctx;
             (*fmt_ctx).flags |= ffi::AVFMT_FLAG_CUSTOM_IO;
 
+            let cleanup_on_err = |mut avio: *mut ffi::AVIOContext| {
+                ffi::avformat_free_context(fmt_ctx);
+                ffi::av_freep(&mut (*avio).buffer as *mut *mut u8 as *mut std::ffi::c_void);
+                ffi::avio_context_free(&mut avio);
+                let _ = Box::from_raw(broadcaster_ptr);
+            };
+
             let v_st = ffi::avformat_new_stream(fmt_ctx, ptr::null());
             if v_st.is_null() {
+                cleanup_on_err(avio_ctx);
                 anyhow::bail!("Failed to create fMP4 video stream");
             }
             let v_par = (*v_st).codecpar;
@@ -94,6 +107,7 @@ impl Fmp4Muxer {
             let audio_stream_idx = if audio {
                 let a_st = ffi::avformat_new_stream(fmt_ctx, ptr::null());
                 if a_st.is_null() {
+                    cleanup_on_err(avio_ctx);
                     anyhow::bail!("Failed to create fMP4 audio stream");
                 }
                 let a_par = (*a_st).codecpar;
@@ -101,6 +115,16 @@ impl Fmp4Muxer {
                 (*a_par).codec_id = ffi::AVCodecID::AV_CODEC_ID_AAC;
                 (*a_par).sample_rate = AUDIO_SAMPLE_RATE as i32;
                 ffi::av_channel_layout_default(&mut (*a_par).ch_layout, AUDIO_CHANNELS as i32);
+                // AudioSpecificConfig for 48kHz stereo AAC-LC: 0x11 0x90
+                let asc = [0x11u8, 0x90u8];
+                let a_extra =
+                    ffi::av_mallocz(asc.len() + ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize)
+                        as *mut u8;
+                if !a_extra.is_null() {
+                    ptr::copy_nonoverlapping(asc.as_ptr(), a_extra, asc.len());
+                    (*a_par).extradata = a_extra;
+                    (*a_par).extradata_size = asc.len() as i32;
+                }
                 (*a_st).time_base = ffi::AVRational { num: 1, den: 90_000 };
                 Some((*a_st).index)
             } else {
@@ -142,7 +166,13 @@ impl Fmp4Muxer {
                 avcc.extend_from_slice(&pps);
 
                 let extra = ffi::av_mallocz(avcc.len() + ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize) as *mut u8;
+                if extra.is_null() {
+                    anyhow::bail!("av_mallocz failed for H.264 extradata");
+                }
                 ptr::copy_nonoverlapping(avcc.as_ptr(), extra, avcc.len());
+                if !(*par).extradata.is_null() {
+                    ffi::av_free((*par).extradata as *mut std::ffi::c_void);
+                }
                 (*par).extradata = extra;
                 (*par).extradata_size = avcc.len() as i32;
                 (*par).width = self.width as i32;
@@ -174,11 +204,16 @@ impl Fmp4Muxer {
             if pkt.is_null() {
                 return Ok(());
             }
-            ffi::av_new_packet(pkt, avcc.len() as i32);
+            if ffi::av_new_packet(pkt, avcc.len() as i32) < 0 {
+                ffi::av_packet_free(&mut pkt);
+                return Ok(());
+            }
             ptr::copy_nonoverlapping(avcc.as_ptr(), (*pkt).data, avcc.len());
             (*pkt).stream_index = self.video_stream_idx;
             (*pkt).pts = pts_90k as i64;
             (*pkt).dts = pts_90k as i64;
+            let v_st = *(*self.fmt_ctx).streams.add(self.video_stream_idx as usize);
+            ffi::av_packet_rescale_ts(pkt, ffi::AVRational { num: 1, den: 90_000 }, (*v_st).time_base);
             if is_idr {
                 (*pkt).flags |= ffi::AV_PKT_FLAG_KEY;
             }
@@ -200,11 +235,16 @@ impl Fmp4Muxer {
             if pkt.is_null() {
                 return Ok(());
             }
-            ffi::av_new_packet(pkt, raw_aac.len() as i32);
+            if ffi::av_new_packet(pkt, raw_aac.len() as i32) < 0 {
+                ffi::av_packet_free(&mut pkt);
+                return Ok(());
+            }
             ptr::copy_nonoverlapping(raw_aac.as_ptr(), (*pkt).data, raw_aac.len());
             (*pkt).stream_index = a_idx;
             (*pkt).pts = pts_90k as i64;
             (*pkt).dts = pts_90k as i64;
+            let a_st = *(*self.fmt_ctx).streams.add(a_idx as usize);
+            ffi::av_packet_rescale_ts(pkt, ffi::AVRational { num: 1, den: 90_000 }, (*a_st).time_base);
             let _ = ffi::av_interleaved_write_frame(self.fmt_ctx, pkt);
             ffi::av_packet_free(&mut pkt);
         }

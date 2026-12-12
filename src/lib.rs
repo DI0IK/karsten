@@ -1,9 +1,13 @@
 pub mod capture;
 pub mod cli;
+pub mod config;
 pub mod daemon;
 pub mod input;
 pub mod ipc;
 pub mod media;
 pub mod protocol;
+pub mod receiver;
+pub mod sysd;
 pub mod tui;
 pub mod types;
+pub mod viewer;

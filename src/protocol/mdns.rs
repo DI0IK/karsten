@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent};
+use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
@@ -79,6 +79,29 @@ impl MdnsRegistry {
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
         let _ = self.daemon.shutdown();
+    }
+
+    pub fn register(
+        &self,
+        service_type: &str,
+        instance_name: &str,
+        port: u16,
+        properties: &[(&str, &str)],
+    ) -> Result<String> {
+        let host = format!("{}.local.", instance_name.replace(' ', "-"));
+        let info = ServiceInfo::new(service_type, instance_name, &host, "", port, properties)
+            .context("Failed to construct mDNS ServiceInfo")?
+            .enable_addr_auto();
+        let fullname = info.get_fullname().to_string();
+        self.daemon
+            .register(info)
+            .with_context(|| format!("Failed to register mDNS service {fullname}"))?;
+        Ok(fullname)
+    }
+
+    pub fn unregister(&self, fullname: &str) -> Result<()> {
+        let _ = self.daemon.unregister(fullname);
+        Ok(())
     }
 
     /// Browse `service_type` (e.g. `"_googlecast._tcp.local."`) and send full snapshots

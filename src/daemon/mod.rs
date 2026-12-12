@@ -9,14 +9,19 @@ use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tracing::{error, info, warn};
 
 use crate::capture::{CompositorBackend, detect_compositor};
+use crate::config::Config;
 use crate::ipc::{DaemonEvent, Request, Response, socket_path};
 use crate::media::{self, ActivePipeline};
 use crate::protocol::airplay::AirPlayBackend;
 use crate::protocol::chromecast::ChromecastBackend;
 use crate::protocol::mdns::MdnsRegistry;
 use crate::protocol::miracast::MiracastBackend;
+use crate::protocol::miracast::p2p_sink::MiracastSinkBackend;
 use crate::protocol::ms_mice::MsMiceBackend;
+use crate::protocol::ms_mice::receiver::MsMiceReceiver;
 use crate::protocol::{BackendEvent, ConnectParams, SinkBackend};
+use crate::receiver::ReceiverBackend;
+use crate::receiver::supervisor::ReceiverSupervisor;
 use crate::types::{CaptureMode, CastState, SinkInfo, SinkProtocol};
 
 struct DaemonState {
@@ -44,6 +49,7 @@ pub struct Daemon {
     backends: Vec<Arc<dyn SinkBackend>>,
     mdns: Option<MdnsRegistry>,
     compositor: Box<dyn CompositorBackend>,
+    receiver: Arc<ReceiverSupervisor>,
     state: Mutex<DaemonState>,
     op_lock: Mutex<()>,
     discovery_tx: Mutex<Option<mpsc::UnboundedSender<(SinkProtocol, BackendEvent)>>>,
@@ -72,14 +78,46 @@ impl Daemon {
             }
         };
 
+        let config = Config::load();
+        let mut recv_backends: Vec<Arc<dyn ReceiverBackend>> = Vec::new();
+        for proto in &config.receiver.protocols {
+            match proto {
+                SinkProtocol::MiracastP2p => {
+                    recv_backends.push(Arc::new(MiracastSinkBackend::new(
+                        config.receiver.device_name.clone(),
+                        config.receiver.preferred_pairing,
+                    )));
+                }
+                SinkProtocol::MsMice => {
+                    if let Some(ref mdns_reg) = mdns {
+                        recv_backends.push(Arc::new(MsMiceReceiver::new(
+                            mdns_reg.clone(),
+                            config.receiver.device_name.clone(),
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let compositor = detect_compositor();
         info!("Detected compositor backend: {}", compositor.name());
 
         let (events_tx, _) = broadcast::channel(64);
+        let (recv_state_tx, mut recv_state_rx) = mpsc::unbounded_channel::<CastState>();
+        let receiver = ReceiverSupervisor::new(
+            config.receiver,
+            recv_backends,
+            Arc::new(move |st| {
+                let _ = recv_state_tx.send(st);
+            }),
+        );
+
         let daemon = Arc::new(Self {
             backends,
             mdns,
             compositor,
+            receiver,
             state: Mutex::new(DaemonState {
                 sinks_by_protocol: HashMap::new(),
                 cast_state: CastState::Idle,
@@ -93,6 +131,20 @@ impl Daemon {
             events_tx,
         });
 
+        let this_recv = Arc::clone(&daemon);
+        tokio::spawn(async move {
+            while let Some(next) = recv_state_rx.recv().await {
+                let mut st = this_recv.state.lock().await;
+                if matches!(st.cast_state, CastState::Idle | CastState::Receiving { .. }) {
+                    st.cast_state = next.clone();
+                    let _ = this_recv
+                        .events_tx
+                        .send(DaemonEvent::StateChanged { state: next });
+                }
+            }
+        });
+
+        daemon.receiver.start_listening_if_idle().await;
         daemon.start_discovery_all().await;
         Ok(daemon)
     }
@@ -212,6 +264,7 @@ impl Daemon {
 
     pub async fn shutdown(self: &Arc<Self>) {
         info!("Shutting down karstend, cleaning up active sessions");
+        let _ = self.receiver.set_enabled(false).await;
         let _ = self.disconnect_internal(None).await;
         if let Some(mdns) = &self.mdns {
             mdns.shutdown();
@@ -275,6 +328,7 @@ impl Daemon {
         if was_miracast {
             self.restart_miracast_discovery().await;
         }
+        self.receiver.resume_after_outgoing().await;
         Ok(())
     }
 
@@ -286,6 +340,7 @@ impl Daemon {
         audio: bool,
         touch: bool,
     ) -> Result<()> {
+        self.receiver.pause_for_outgoing().await;
         self.signal_connect_cancel().await;
         let _guard = self.op_lock.lock().await;
 
@@ -300,10 +355,13 @@ impl Daemon {
             }
         }
 
-        let (backend_idx, sink) = self
-            .find_backend_for_sink(&sink_id)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("Sink '{sink_id}' not found"))?;
+        let (backend_idx, sink) = match self.find_backend_for_sink(&sink_id).await {
+            Some(found) => found,
+            None => {
+                self.receiver.resume_after_outgoing().await;
+                anyhow::bail!("Sink '{sink_id}' not found");
+            }
+        };
 
         let backend = Arc::clone(&self.backends[backend_idx]);
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -425,6 +483,7 @@ impl Daemon {
                 if sink.protocol == SinkProtocol::MiracastP2p {
                     self.restart_miracast_discovery().await;
                 }
+                self.receiver.resume_after_outgoing().await;
                 anyhow::bail!("Connection cancelled");
             }
         };
@@ -440,6 +499,7 @@ impl Daemon {
                 if sink.protocol == SinkProtocol::MiracastP2p {
                     self.restart_miracast_discovery().await;
                 }
+                self.receiver.resume_after_outgoing().await;
                 return Err(e);
             }
         };
@@ -458,6 +518,7 @@ impl Daemon {
                 if sink.protocol == SinkProtocol::MiracastP2p {
                     self.restart_miracast_discovery().await;
                 }
+                self.receiver.resume_after_outgoing().await;
                 return Err(e);
             }
         };
@@ -492,10 +553,21 @@ impl Daemon {
             let _ = std::fs::remove_file(&path);
         }
         let listener = UnixListener::bind(&path)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         info!("karstend listening on {}", path.display());
 
+        let my_uid = unsafe { libc::geteuid() };
         loop {
             let (stream, _) = listener.accept().await?;
+            if let Ok(cred) = stream.peer_cred()
+                && cred.uid() != my_uid
+            {
+                warn!("Rejected karstend IPC client from UID {}", cred.uid());
+                continue;
+            }
             let this = Arc::clone(&self);
             tokio::spawn(async move {
                 if let Err(e) = this.handle_client(stream).await {
@@ -588,17 +660,70 @@ impl Daemon {
                     let state = self.state.lock().await.cast_state.clone();
                     write_json(&mut write_half, &Response::Status { state }).await?;
                 }
+                Request::ReceiverStatus => {
+                    let (enabled, listening, protocols) = self.receiver.status().await;
+                    let state = self.state.lock().await.cast_state.clone();
+                    write_json(
+                        &mut write_half,
+                        &Response::ReceiverStatus {
+                            enabled,
+                            listening,
+                            protocols,
+                            state,
+                        },
+                    )
+                    .await?;
+                }
+                Request::SetReceiverEnabled { enabled } => {
+                    let resp = match self.receiver.set_enabled(enabled).await {
+                        Ok(()) => Response::Ok,
+                        Err(e) => Response::Error {
+                            message: format!("{e:#}"),
+                        },
+                    };
+                    write_json(&mut write_half, &resp).await?;
+                }
+                Request::StopReceiving => {
+                    self.receiver.stop_active_session().await;
+                    write_json(&mut write_half, &Response::Ok).await?;
+                }
                 Request::Subscribe => {
                     let mut rx = self.events_tx.subscribe();
                     write_json(&mut write_half, &Response::Ok).await?;
-                    while let Ok(event) = rx.recv().await {
-                        if write_json(&mut write_half, &Response::Event { event })
-                            .await
-                            .is_err()
-                        {
-                            break;
+
+                    // Auto-pause idle receiver listening while the TUI is open so
+                    // Miracast P2P Source discovery can find sinks to cast to.
+                    if self.receiver.pause_for_tui_scan().await {
+                        self.restart_miracast_discovery().await;
+                    }
+
+                    let mut eof_line = String::new();
+                    loop {
+                        tokio::select! {
+                            ev = rx.recv() => {
+                                match ev {
+                                    Ok(event) => {
+                                        if write_json(&mut write_half, &Response::Event { event })
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                }
+                            }
+                            read_res = reader.read_line(&mut eof_line) => {
+                                match read_res {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => eof_line.clear(),
+                                }
+                            }
                         }
                     }
+
+                    self.receiver.resume_after_tui_scan().await;
                     break;
                 }
             }

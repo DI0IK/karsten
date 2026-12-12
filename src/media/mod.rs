@@ -2,6 +2,7 @@ pub mod encoder;
 pub mod fmp4_http;
 pub mod fmp4_muxer;
 pub mod ts_rtp;
+pub mod ts_rtp_recv;
 
 use std::os::fd::OwnedFd;
 use std::sync::Arc;

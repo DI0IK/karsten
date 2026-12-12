@@ -172,11 +172,16 @@ fn run_pipewire_loop(
                 return;
             }
             let stride = datas[0].chunk().stride().max((w * 4) as i32) as u32;
+            let offset = datas[0].chunk().offset() as usize;
             let size = datas[0].chunk().size() as usize;
             if let Some(slice) = datas[0].data() {
-                let usable = size.min(slice.len());
-                let needed = (stride as usize) * (h as usize);
-                if usable >= needed && needed > 0 {
+                let start = offset.min(slice.len());
+                let end = start.saturating_add(size).min(slice.len());
+                let valid = &slice[start..end];
+                let Some(needed) = (stride as usize).checked_mul(h as usize) else {
+                    return;
+                };
+                if valid.len() >= needed && needed > 0 {
                     st.seq = st.seq.wrapping_add(1);
                     if let Ok(mut guard) = frame_out.lock() {
                         match &mut *guard {
@@ -187,7 +192,7 @@ fn run_pipewire_loop(
                                     && existing.format == fmt
                                     && existing.data.len() == needed =>
                             {
-                                existing.data.copy_from_slice(&slice[..needed]);
+                                existing.data.copy_from_slice(&valid[..needed]);
                                 existing.seq = st.seq;
                             }
                             slot => {
@@ -196,7 +201,7 @@ fn run_pipewire_loop(
                                     height: h,
                                     stride,
                                     format: fmt,
-                                    data: slice[..needed].to_vec(),
+                                    data: valid[..needed].to_vec(),
                                     seq: st.seq,
                                 });
                             }

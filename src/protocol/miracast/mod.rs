@@ -1,17 +1,20 @@
-pub mod nm_p2p;
+pub mod p2p_sink;
 pub mod rtsp;
+pub mod rtsp_codec;
+pub mod rtsp_sink;
+pub mod sys_p2p;
+pub mod wfd;
 
 use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::{Mutex, mpsc, oneshot};
-use zbus::OwnedObjectPath;
 
 use crate::protocol::{BackendEvent, ConnectParams, MediaControl, MediaTarget, SinkBackend};
 use crate::types::{SinkInfo, SinkProtocol};
 
-use self::nm_p2p::NmP2pClient;
+use self::sys_p2p::SysP2pClient;
 
 struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
 
@@ -30,8 +33,8 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 pub struct MiracastBackend {
-    nm: Arc<NmP2pClient>,
-    active_conn: Mutex<Option<OwnedObjectPath>>,
+    sys: Arc<SysP2pClient>,
+    connected: Mutex<bool>,
     stop_watch: Mutex<Option<oneshot::Sender<()>>>,
     teardown_tx: Mutex<Option<oneshot::Sender<()>>>,
 }
@@ -39,8 +42,8 @@ pub struct MiracastBackend {
 impl MiracastBackend {
     pub async fn new() -> Result<Self> {
         Ok(Self {
-            nm: Arc::new(NmP2pClient::new().await?),
-            active_conn: Mutex::new(None),
+            sys: Arc::new(SysP2pClient::new()),
+            connected: Mutex::new(false),
             stop_watch: Mutex::new(None),
             teardown_tx: Mutex::new(None),
         })
@@ -54,15 +57,15 @@ impl SinkBackend for MiracastBackend {
     }
 
     async fn start_discovery(&self, events: mpsc::UnboundedSender<BackendEvent>) -> Result<()> {
-        self.nm.start_find().await?;
+        self.sys.start_find().await?;
 
         let (stop_tx, stop_rx) = oneshot::channel();
         *self.stop_watch.lock().await = Some(stop_tx);
 
-        let nm = Arc::clone(&self.nm);
+        let sys = Arc::clone(&self.sys);
         let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
-            nm.watch_peers(peer_tx, stop_rx).await;
+            sys.watch_peers(peer_tx, stop_rx).await;
         });
 
         tokio::spawn(async move {
@@ -80,16 +83,15 @@ impl SinkBackend for MiracastBackend {
         if let Some(tx) = self.stop_watch.lock().await.take() {
             let _ = tx.send(());
         }
-        self.nm.stop_find().await
+        self.sys.stop_find().await
     }
 
     async fn list_sinks(&self) -> Result<Vec<SinkInfo>> {
-        let peers = self.nm.list_peers().await?;
-        Ok(peers.into_iter().map(|p| p.info).collect())
+        self.sys.list_peers().await
     }
 
     async fn request_pin(&self, sink_id: &str) -> Result<()> {
-        self.nm.request_pin(sink_id).await
+        self.sys.request_pin(sink_id).await
     }
 
     async fn connect(
@@ -98,7 +100,6 @@ impl SinkBackend for MiracastBackend {
         params: ConnectParams<'_>,
         events: mpsc::UnboundedSender<BackendEvent>,
     ) -> Result<(MediaTarget, mpsc::UnboundedReceiver<MediaControl>)> {
-        // Stop the 20s StartFind refresh timer without calling NM StopFind (matching GND).
         if let Some(tx) = self.stop_watch.lock().await.take() {
             let _ = tx.send(());
         }
@@ -114,8 +115,10 @@ impl SinkBackend for MiracastBackend {
             rtsp::accept_and_negotiate(audio, touch, crop, touch_output, rtsp_events).await
         })));
 
-        let ac_path = self.nm.connect_p2p(sink_id, params.pin).await?;
-        *self.active_conn.lock().await = Some(ac_path);
+        self.sys.connect_p2p(sink_id, params.pin).await?;
+        *self.connected.lock().await = true;
+        tracing::info!("Miracast P2P connected; waiting for sink RTSP handshake on :7236");
+        let _ = events.send(BackendEvent::StageUpdate("Waiting for RTSP handshake".into()));
 
         let rtsp_fut = rtsp_guard.take().expect("rtsp task present");
         let (session, ctrl_rx, teardown_tx) = rtsp_fut.await??;
@@ -138,8 +141,8 @@ impl SinkBackend for MiracastBackend {
             let _ = tx.send(());
             tokio::time::sleep(std::time::Duration::from_millis(350)).await;
         }
-        if let Some(ac_path) = self.active_conn.lock().await.take() {
-            self.nm.deactivate(&ac_path).await?;
+        if std::mem::take(&mut *self.connected.lock().await) {
+            self.sys.deactivate().await?;
         }
         Ok(())
     }

@@ -1,18 +1,8 @@
 pub mod uibc;
 
-use std::path::PathBuf;
-
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_INPUTD_SOCKET: &str = "/run/karsten-inputd.sock";
-
-pub fn inputd_socket_path() -> PathBuf {
-    std::env::var_os("KARSTEN_INPUTD_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_INPUTD_SOCKET))
-}
-
-/// Touch-only IPC events sent from `karstend` to the privilege-separated `karsten-inputd`.
+/// Touch-only IPC events sent from `karstend` to the privilege-separated `karsten-sysd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum TouchCommand {

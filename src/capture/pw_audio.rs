@@ -134,22 +134,25 @@ fn run_pw_audio_loop(
             if let Some(mut buf) = stream.dequeue_buffer() {
                 let datas = buf.datas_mut();
                 if let Some(data) = datas.first_mut() {
+                    let offset = data.chunk().offset() as usize;
                     let size = data.chunk().size() as usize;
                     if size >= 4
                         && let Some(slice) = data.data() {
-                            let valid = &slice[..size.min(slice.len())];
+                            let start = offset.min(slice.len());
+                            let end = start.saturating_add(size).min(slice.len());
+                            let valid = &slice[start..end];
                             let floats: Vec<f32> = valid
                                 .as_chunks::<4>().0.iter()
                                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                                 .collect();
                             if !floats.is_empty()
-                                && let Ok(mut q) = samples_buf.lock() {
-                                    // Cap buffer at ~500ms to prevent drift
-                                    let max_samples =
-                                        (AUDIO_SAMPLE_RATE as usize) * (AUDIO_CHANNELS as usize) / 2;
-                                    while q.len() + floats.len() > max_samples {
-                                        q.pop_front();
-                                    }
+                                && let Ok(mut q) = samples_buf.try_lock() {
+                                    // Cap buffer at ~500ms, dropping whole stereo frames.
+                                    let ch = AUDIO_CHANNELS as usize;
+                                    let max_samples = (AUDIO_SAMPLE_RATE as usize) * ch / 2;
+                                    let excess = (q.len() + floats.len()).saturating_sub(max_samples);
+                                    let drop_n = ((excess + ch - 1) / ch * ch).min(q.len());
+                                    q.drain(..drop_n);
                                     q.extend(floats);
                                 }
                         }

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{CaptureMode, CastState, SinkInfo};
+use crate::types::{CaptureMode, CastState, SinkInfo, SinkProtocol};
 
 pub fn socket_path() -> PathBuf {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
@@ -30,6 +30,11 @@ pub enum Request {
     },
     Disconnect,
     Status,
+    ReceiverStatus,
+    SetReceiverEnabled {
+        enabled: bool,
+    },
+    StopReceiving,
     Subscribe,
 }
 
@@ -39,6 +44,12 @@ pub enum Response {
     Pong,
     Sinks { sinks: Vec<SinkInfo> },
     Status { state: CastState },
+    ReceiverStatus {
+        enabled: bool,
+        listening: bool,
+        protocols: Vec<SinkProtocol>,
+        state: CastState,
+    },
     Ok,
     Error { message: String },
     Event { event: DaemonEvent },

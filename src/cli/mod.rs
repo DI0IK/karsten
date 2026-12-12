@@ -1,4 +1,5 @@
 use std::io::{self, IsTerminal, Write};
+use std::net::IpAddr;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -87,6 +88,29 @@ pub enum Command {
     /// Disconnect active cast session
     Disconnect,
     /// Show current karstend status
+    Status,
+    /// Manage wireless display receiver (Sink) mode
+    Receiver {
+        #[command(subcommand)]
+        action: ReceiverAction,
+    },
+    /// Stop an active incoming receiver session
+    StopReceiving,
+    /// Launch the MPEG-TS/RTP viewer window (used by karstend)
+    Viewer {
+        #[arg(long)]
+        port: u16,
+        #[arg(long)]
+        peer: Option<IpAddr>,
+        #[arg(long, default_value = "Wireless Display")]
+        title: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReceiverAction {
+    Enable,
+    Disable,
     Status,
 }
 
@@ -232,6 +256,46 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             Response::Error { message } => bail!("{message}"),
             other => bail!("Unexpected response: {other:?}"),
         },
+        Command::Receiver { action } => match action {
+            ReceiverAction::Enable => {
+                match send_request(&Request::SetReceiverEnabled { enabled: true }).await? {
+                    Response::Ok => println!("Receiver enabled."),
+                    Response::Error { message } => bail!("{message}"),
+                    other => bail!("Unexpected response: {other:?}"),
+                }
+            }
+            ReceiverAction::Disable => {
+                match send_request(&Request::SetReceiverEnabled { enabled: false }).await? {
+                    Response::Ok => println!("Receiver disabled."),
+                    Response::Error { message } => bail!("{message}"),
+                    other => bail!("Unexpected response: {other:?}"),
+                }
+            }
+            ReceiverAction::Status => match send_request(&Request::ReceiverStatus).await? {
+                Response::ReceiverStatus {
+                    enabled,
+                    listening,
+                    protocols,
+                    state,
+                } => {
+                    let protos: Vec<_> = protocols.iter().map(|p| p.short_label()).collect();
+                    println!(
+                        "Receiver: enabled={enabled}, listening={listening}, protocols=[{}], state={state}",
+                        protos.join(", ")
+                    );
+                }
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("Unexpected response: {other:?}"),
+            },
+        },
+        Command::StopReceiving => match send_request(&Request::StopReceiving).await? {
+            Response::Ok => println!("Stopped incoming receiver session."),
+            Response::Error { message } => bail!("{message}"),
+            other => bail!("Unexpected response: {other:?}"),
+        },
+        Command::Viewer { port, peer, title } => {
+            crate::viewer::run_viewer(port, peer, title)?;
+        }
     }
     Ok(())
 }

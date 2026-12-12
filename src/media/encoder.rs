@@ -666,10 +666,12 @@ fn encode_and_send(
         }
         EncoderBackend::Software { enc } => {
             sw_frame.set_pts(Some(pts_90k as i64));
-            if want_idr {
-                unsafe {
-                    (*sw_frame.as_mut_ptr()).pict_type = ffi::AVPictureType::AV_PICTURE_TYPE_I;
-                }
+            unsafe {
+                (*sw_frame.as_mut_ptr()).pict_type = if want_idr {
+                    ffi::AVPictureType::AV_PICTURE_TYPE_I
+                } else {
+                    ffi::AVPictureType::AV_PICTURE_TYPE_NONE
+                };
             }
             enc.send_frame(sw_frame)?;
             let enc_us = t_enc.elapsed().as_micros() as u64;

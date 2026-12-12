@@ -13,8 +13,8 @@ name = "karsten"
 path = "src/bin/karsten.rs"
 
 [[bin]]
-name = "karsten-inputd"
-path = "src/bin/karsten_inputd.rs"
+name = "karsten-sysd"
+path = "src/bin/karsten_sysd.rs"
 
 [dependencies]
 anyhow = "1"
@@ -28,10 +28,12 @@ evdev = "0.13"
 ffmpeg-next = { version = "7", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }
 futures-util = "0.3"
 hkdf = "0.13"
+libc = "0.2"
 mdns-sd = "0.22"
 num-bigint = "0.5"
 pipewire = "0.10"
 plist = "1"
+pollster = "0.4"
 prost = "0.14"
 rand = "0.10"
 ratatui = "0.30"
@@ -41,7 +43,10 @@ serde_json = "1"
 sha2 = "0.11"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = "0.26"
+toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = "24"
+winit = "0.30"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 zbus = { version = "6", default-features = false, features = ["tokio"] }
