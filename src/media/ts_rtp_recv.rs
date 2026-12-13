@@ -53,7 +53,7 @@ pub fn parse_rtp_mp2t(pkt: &[u8]) -> Option<(u16, &[u8])> {
     }
 
     let payload = &pkt[offset..end];
-    if payload.is_empty() || payload.len() % TS_PACKET_SIZE != 0 {
+    if payload.is_empty() || !payload.len().is_multiple_of(TS_PACKET_SIZE) {
         // Still allow non-aligned payloads if they start with sync byte 0x47
         if payload.first().copied() != Some(0x47) {
             return None;

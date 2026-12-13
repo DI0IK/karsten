@@ -153,75 +153,74 @@ pub fn run_demux_decode(
             }
             let idx = stream.index();
             if Some(idx) == video_stream_idx {
-                if let Some(dec) = video_dec.as_mut() {
-                    if dec.send_packet(&packet).is_ok() {
-                        while dec.receive_frame(&mut decoded_video).is_ok() {
-                            let w = decoded_video.width();
-                            let h = decoded_video.height();
-                            let fmt = decoded_video.format();
-                            if w == 0 || h == 0 {
-                                continue;
-                            }
-                            let needs_new = sws
-                                .as_ref()
-                                .is_none_or(|(sw, sh, sf, _)| *sw != w || *sh != h || *sf != fmt);
-                            if needs_new {
-                                let ctx = SwsContext::get(
-                                    fmt,
-                                    w,
-                                    h,
-                                    Pixel::YUV420P,
-                                    w,
-                                    h,
-                                    SwsFlags::BILINEAR,
-                                )?;
-                                sws = Some((w, h, fmt, ctx));
-                            }
-                            let mut yuv = ffmpeg::frame::Video::empty();
-                            sws.as_mut().unwrap().3.run(&decoded_video, &mut yuv)?;
-                            let frame = extract_yuv420p(&yuv, w, h);
-                            let _ = frame_tx.try_send(frame);
+                if let Some(dec) = video_dec.as_mut()
+                    && dec.send_packet(&packet).is_ok()
+                {
+                    while dec.receive_frame(&mut decoded_video).is_ok() {
+                        let w = decoded_video.width();
+                        let h = decoded_video.height();
+                        let fmt = decoded_video.format();
+                        if w == 0 || h == 0 {
+                            continue;
                         }
+                        let needs_new = sws
+                            .as_ref()
+                            .is_none_or(|(sw, sh, sf, _)| *sw != w || *sh != h || *sf != fmt);
+                        if needs_new {
+                            let ctx = SwsContext::get(
+                                fmt,
+                                w,
+                                h,
+                                Pixel::YUV420P,
+                                w,
+                                h,
+                                SwsFlags::BILINEAR,
+                            )?;
+                            sws = Some((w, h, fmt, ctx));
+                        }
+                        let mut yuv = ffmpeg::frame::Video::empty();
+                        sws.as_mut().unwrap().3.run(&decoded_video, &mut yuv)?;
+                        let frame = extract_yuv420p(&yuv, w, h);
+                        let _ = frame_tx.try_send(frame);
                     }
                 }
-            } else if Some(idx) == audio_stream_idx {
-                if let (Some(dec), Some(abuf)) = (audio_dec.as_mut(), audio_buf.as_ref()) {
-                    if dec.send_packet(&packet).is_ok() {
-                        while dec.receive_frame(&mut decoded_audio).is_ok() {
-                            if swr.is_none() {
-                                if let Ok(ctx) = resampling::Context::get(
-                                    decoded_audio.format(),
-                                    decoded_audio.channel_layout(),
-                                    decoded_audio.rate(),
-                                    ffmpeg::format::Sample::F32(
-                                        ffmpeg::format::sample::Type::Packed,
-                                    ),
-                                    ffmpeg::ChannelLayout::STEREO,
-                                    PLAYBACK_SAMPLE_RATE,
-                                ) {
-                                    swr = Some(ctx);
-                                }
-                            }
-                            if let Some(resampler) = swr.as_mut() {
-                                let mut out = ffmpeg::frame::Audio::empty();
-                                if resampler.run(&decoded_audio, &mut out).is_ok() {
-                                    let samples = out.samples() * (PLAYBACK_CHANNELS as usize);
-                                    let data = out.data(0);
-                                    let byte_len = (samples * 4).min(data.len());
-                                    let floats: &[f32] = std::slice::from_raw_parts(
-                                        data.as_ptr() as *const f32,
-                                        byte_len / 4,
-                                    );
-                                    let mut q = abuf.lock().unwrap_or_else(|e| e.into_inner());
-                                    // Cap audio latency to ~250ms, dropping whole stereo frames.
-                                    let ch = PLAYBACK_CHANNELS as usize;
-                                    let max_cap = (PLAYBACK_SAMPLE_RATE as usize / 4) * ch;
-                                    let excess = (q.len() + floats.len()).saturating_sub(max_cap);
-                                    let drop_n = ((excess + ch - 1) / ch * ch).min(q.len());
-                                    q.drain(..drop_n);
-                                    q.extend(floats);
-                                }
-                            }
+            } else if Some(idx) == audio_stream_idx
+                && let (Some(dec), Some(abuf)) = (audio_dec.as_mut(), audio_buf.as_ref())
+                && dec.send_packet(&packet).is_ok()
+            {
+                while dec.receive_frame(&mut decoded_audio).is_ok() {
+                    if swr.is_none()
+                        && let Ok(ctx) = resampling::Context::get(
+                            decoded_audio.format(),
+                            decoded_audio.channel_layout(),
+                            decoded_audio.rate(),
+                            ffmpeg::format::Sample::F32(
+                                ffmpeg::format::sample::Type::Packed,
+                            ),
+                            ffmpeg::ChannelLayout::STEREO,
+                            PLAYBACK_SAMPLE_RATE,
+                        )
+                    {
+                        swr = Some(ctx);
+                    }
+                    if let Some(resampler) = swr.as_mut() {
+                        let mut out = ffmpeg::frame::Audio::empty();
+                        if resampler.run(&decoded_audio, &mut out).is_ok() {
+                            let samples = out.samples() * (PLAYBACK_CHANNELS as usize);
+                            let data = out.data(0);
+                            let byte_len = (samples * 4).min(data.len());
+                            let floats: &[f32] = std::slice::from_raw_parts(
+                                data.as_ptr() as *const f32,
+                                byte_len / 4,
+                            );
+                            let mut q = abuf.lock().unwrap_or_else(|e| e.into_inner());
+                            // Cap audio latency to ~250ms, dropping whole stereo frames.
+                            let ch = PLAYBACK_CHANNELS as usize;
+                            let max_cap = (PLAYBACK_SAMPLE_RATE as usize / 4) * ch;
+                            let excess = (q.len() + floats.len()).saturating_sub(max_cap);
+                            let drop_n = (excess.div_ceil(ch) * ch).min(q.len());
+                            q.drain(..drop_n);
+                            q.extend(floats);
                         }
                     }
                 }

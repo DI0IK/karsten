@@ -143,3 +143,9 @@ impl SysP2pClient {
         }
     }
 }
+
+impl Default for SysP2pClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}

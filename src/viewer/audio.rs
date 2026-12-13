@@ -121,10 +121,10 @@ fn run_pw_playback_loop(
                 if let Some(tx) = ready_tx.take() {
                     let _ = tx.send(Ok(()));
                 }
-            } else if let pw::stream::StreamState::Error(err) = new {
-                if let Some(tx) = ready_tx.take() {
-                    let _ = tx.send(Err(anyhow::anyhow!("PipeWire playback error: {err}")));
-                }
+            } else if let pw::stream::StreamState::Error(err) = new
+                && let Some(tx) = ready_tx.take()
+            {
+                let _ = tx.send(Err(anyhow::anyhow!("PipeWire playback error: {err}")));
             }
         })
         .process(move |stream, _| {
@@ -148,10 +148,8 @@ fn run_pw_playback_loop(
 
             let mut written = 0usize;
             if let Ok(mut q) = samples.try_lock() {
-                if !primed {
-                    if q.len() >= PREFILL_FLOATS {
-                        primed = true;
-                    }
+                if !primed && q.len() >= PREFILL_FLOATS {
+                    primed = true;
                 }
                 if primed {
                     let avail = q.len().min(float_count);

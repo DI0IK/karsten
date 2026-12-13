@@ -73,7 +73,7 @@ pub async fn read_mice_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<M
     let mut hdr = [0u8; 4];
     reader.read_exact(&mut hdr).await?;
     let total_len = u16::from_be_bytes([hdr[0], hdr[1]]) as usize;
-    if total_len < 4 || total_len > MAX_MICE_FRAME_BYTES {
+    if !(4..=MAX_MICE_FRAME_BYTES).contains(&total_len) {
         bail!("Invalid MS-MICE frame length: {total_len}");
     }
     if hdr[2] != 0x01 {
@@ -107,7 +107,9 @@ pub async fn read_mice_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<M
 
 fn decode_utf16_le(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     String::from_utf16_lossy(&units)

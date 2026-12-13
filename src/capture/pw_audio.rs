@@ -151,7 +151,7 @@ fn run_pw_audio_loop(
                                     let ch = AUDIO_CHANNELS as usize;
                                     let max_samples = (AUDIO_SAMPLE_RATE as usize) * ch / 2;
                                     let excess = (q.len() + floats.len()).saturating_sub(max_samples);
-                                    let drop_n = ((excess + ch - 1) / ch * ch).min(q.len());
+                                    let drop_n = (excess.div_ceil(ch) * ch).min(q.len());
                                     q.drain(..drop_n);
                                     q.extend(floats);
                                 }

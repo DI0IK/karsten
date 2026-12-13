@@ -20,8 +20,25 @@ use crate::types::{PairingMode, SinkInfo, SinkProtocol};
 const WPA_SERVICE: &str = "fi.w1.wpa_supplicant1";
 const WPA_PATH: &str = "/fi/w1/wpa_supplicant1";
 const WPA_IFACE: &str = "fi.w1.wpa_supplicant1";
+const WPA_INTERFACE_IFACE: &str = "fi.w1.wpa_supplicant1.Interface";
 const WPA_P2P_IFACE: &str = "fi.w1.wpa_supplicant1.Interface.P2PDevice";
 const WPA_PEER_IFACE: &str = "fi.w1.wpa_supplicant1.Peer";
+
+/// Duty-cycled P2P listen window (seconds) so normal STA Wi-Fi on a single radio
+/// still gets regular uninterrupted channel and scan time.
+const P2P_LISTEN_DURATION_SECS: i32 = 3;
+/// Interval between P2P listen windows when idle (seconds).
+const P2P_LISTEN_INTERVAL_SECS: u64 = 10;
+/// Delay before retrying `find_p2p_interface` after an interface disappears (e.g. suspend/resume).
+const P2P_IFACE_RETRY_SECS: u64 = 2;
+
+/// Returns `true` when `wpa_supplicant`'s STA `State` is actively scanning or connecting.
+fn is_sta_busy_state(state: &str) -> bool {
+    matches!(
+        state,
+        "scanning" | "authenticating" | "associating" | "associated" | "4way_handshake" | "group_handshake"
+    )
+}
 
 /// Compute the 8th (checksum) digit of a 7-digit WPS PIN per WFA WPS spec.
 pub fn wps_pin_checksum(pin7: u32) -> u8 {
@@ -96,6 +113,7 @@ struct WpaPeerInfo {
 struct P2pState {
     listening: bool,
     finding: bool,
+    listen_device_name: Option<String>,
     listen_stop_tx: Option<oneshot::Sender<()>>,
     find_stop_tx: Option<oneshot::Sender<()>>,
     pending_pairing: HashMap<String, PendingPairing>,
@@ -124,6 +142,7 @@ impl P2pManager {
             state: Mutex::new(P2pState {
                 listening: false,
                 finding: false,
+                listen_device_name: None,
                 listen_stop_tx: None,
                 find_stop_tx: None,
                 pending_pairing: HashMap::new(),
@@ -473,6 +492,18 @@ impl P2pManager {
     // Sink-mode P2P (Listen / IncomingPairing / GroupStarted)
     // -------------------------------------------------------------------------
 
+    async fn is_sta_busy(&self, iface_proxy: &Proxy<'_>) -> Result<bool> {
+        let scanning: bool = iface_proxy
+            .get_property("Scanning")
+            .await
+            .context("Failed to query wpa_supplicant Interface.Scanning")?;
+        let state: String = iface_proxy
+            .get_property("State")
+            .await
+            .context("Failed to query wpa_supplicant Interface.State")?;
+        Ok(scanning || is_sta_busy_state(&state))
+    }
+
     pub async fn start_listen(
         self: &Arc<Self>,
         device_name: String,
@@ -481,6 +512,7 @@ impl P2pManager {
         {
             let mut st = self.state.lock().await;
             st.preferred_pairing = preferred_pairing;
+            st.listen_device_name = Some(device_name.clone());
             if st.listening {
                 return Ok(());
             }
@@ -493,11 +525,16 @@ impl P2pManager {
             let iface_path = self.find_p2p_interface().await?;
             self.set_wfd_ies(WfdDeviceType::PrimarySink, Some(&device_name))
                 .await?;
-            let p2p = self.uncached_proxy(iface_path.as_str(), WPA_P2P_IFACE).await?;
-            let _: () = p2p
-                .call("Listen", &(120i32,))
-                .await
-                .context("wpa_supplicant P2PDevice.Listen failed")?;
+            let iface_proxy = self.uncached_proxy(iface_path.as_str(), WPA_INTERFACE_IFACE).await?;
+            if !self.is_sta_busy(&iface_proxy).await.unwrap_or(false) {
+                let p2p = self.uncached_proxy(iface_path.as_str(), WPA_P2P_IFACE).await?;
+                let _: () = p2p
+                    .call("Listen", &(P2P_LISTEN_DURATION_SECS,))
+                    .await
+                    .context("wpa_supplicant P2PDevice.Listen failed")?;
+            } else {
+                debug!("Deferring initial P2P Listen while STA interface is scanning/connecting");
+            }
             Ok(iface_path)
         }
         .await;
@@ -670,100 +707,211 @@ impl P2pManager {
         "Miracast Source".to_string()
     }
 
+    async fn try_listen_if_idle(&self, p2p: &Proxy<'_>, iface_proxy: &Proxy<'_>) -> Result<()> {
+        let idle = {
+            let st = self.state.lock().await;
+            st.listening && st.active_group_path.is_none() && st.active_session_id.is_none()
+        };
+        if !idle {
+            return Ok(());
+        }
+        if self.is_sta_busy(iface_proxy).await? {
+            debug!("Deferring P2P Listen while STA interface is scanning/connecting");
+            return Ok(());
+        }
+        p2p.call::<_, _, ()>("Listen", &(P2P_LISTEN_DURATION_SECS,))
+            .await
+            .context("wpa_supplicant P2PDevice.Listen failed")?;
+        Ok(())
+    }
+
     async fn run_p2p_event_loop(
+        self: &Arc<Self>,
+        initial_iface_path: OwnedObjectPath,
+        stop_rx: &mut oneshot::Receiver<()>,
+    ) {
+        let mut current_iface = Some(initial_iface_path);
+        loop {
+            if !self.state.lock().await.listening {
+                break;
+            }
+            let iface_path = match current_iface.take() {
+                Some(p) => p,
+                None => match self.find_p2p_interface().await {
+                    Ok(p) => {
+                        let dev_name = self.state.lock().await.listen_device_name.clone();
+                        if let Err(e) = self
+                            .set_wfd_ies(WfdDeviceType::PrimarySink, dev_name.as_deref())
+                            .await
+                        {
+                            warn!("Failed to re-apply WFDIEs on {}: {e:#}", p.as_str());
+                        }
+                        info!("P2P Sink re-attached to {}", p.as_str());
+                        p
+                    }
+                    Err(e) => {
+                        debug!("Waiting for wpa_supplicant P2P interface: {e:#}");
+                        tokio::select! {
+                            _ = &mut *stop_rx => break,
+                            _ = tokio::time::sleep(Duration::from_secs(P2P_IFACE_RETRY_SECS)) => continue,
+                        }
+                    }
+                },
+            };
+
+            if !self.run_p2p_iface_loop(iface_path, stop_rx).await {
+                break;
+            }
+            // Interface disappeared (e.g. suspend/resume); wait briefly before re-resolving.
+            tokio::select! {
+                _ = &mut *stop_rx => break,
+                _ = tokio::time::sleep(Duration::from_secs(P2P_IFACE_RETRY_SECS)) => {}
+            }
+        }
+        self.state.lock().await.listening = false;
+    }
+
+    /// Run the P2P event loop for a single `iface_path`.
+    /// Returns `true` if the interface disappeared and should be re-resolved,
+    /// or `false` if listening was stopped.
+    async fn run_p2p_iface_loop(
         self: &Arc<Self>,
         iface_path: OwnedObjectPath,
         stop_rx: &mut oneshot::Receiver<()>,
-    ) {
+    ) -> bool {
         let Ok(p2p) = self.uncached_proxy(iface_path.as_str(), WPA_P2P_IFACE).await else {
             warn!("Failed to create P2PDevice proxy for {}", iface_path.as_str());
-            return;
+            return true;
         };
+        let Ok(iface_proxy) = self.uncached_proxy(iface_path.as_str(), WPA_INTERFACE_IFACE).await else {
+            warn!("Failed to create Interface proxy for {}", iface_path.as_str());
+            return true;
+        };
+        let wpa_proxy = self.uncached_proxy(WPA_PATH, WPA_IFACE).await.ok();
 
         let mut prov_pin = match p2p.receive_signal("ProvisionDiscoveryRequestDisplayPin").await {
             Ok(s) => s,
             Err(e) => {
                 warn!("receive_signal(ProvisionDiscoveryRequestDisplayPin) failed: {e}");
-                return;
+                return true;
             }
         };
         let mut prov_pbc = match p2p.receive_signal("ProvisionDiscoveryPBCRequest").await {
             Ok(s) => s,
             Err(e) => {
                 warn!("receive_signal(ProvisionDiscoveryPBCRequest) failed: {e}");
-                return;
+                return true;
             }
         };
         let mut go_req = match p2p.receive_signal("GONegotiationRequest").await {
             Ok(s) => s,
             Err(e) => {
                 warn!("receive_signal(GONegotiationRequest) failed: {e}");
-                return;
+                return true;
             }
         };
         let mut inv_req = match p2p.receive_signal("InvitationReceived").await {
             Ok(s) => s,
             Err(e) => {
                 warn!("receive_signal(InvitationReceived) failed: {e}");
-                return;
+                return true;
             }
         };
         let mut grp_started = match p2p.receive_signal("GroupStarted").await {
             Ok(s) => s,
             Err(e) => {
                 warn!("receive_signal(GroupStarted) failed: {e}");
-                return;
+                return true;
             }
         };
         let mut grp_finished = match p2p.receive_signal("GroupFinished").await {
             Ok(s) => s,
             Err(e) => {
                 warn!("receive_signal(GroupFinished) failed: {e}");
-                self.state.lock().await.listening = false;
-                return;
+                return true;
             }
         };
         let mut grp_fail = match p2p.receive_signal("GroupFormationFailure").await {
             Ok(s) => s,
             Err(e) => {
                 warn!("receive_signal(GroupFormationFailure) failed: {e}");
-                self.state.lock().await.listening = false;
-                return;
+                return true;
             }
         };
         let mut go_neg_fail = match p2p.receive_signal("GONegotiationFailure").await {
             Ok(s) => s,
             Err(e) => {
                 warn!("receive_signal(GONegotiationFailure) failed: {e}");
-                self.state.lock().await.listening = false;
-                return;
+                return true;
             }
         };
         let mut wps_fail = match p2p.receive_signal("WpsFailed").await {
             Ok(s) => s,
             Err(e) => {
                 warn!("receive_signal(WpsFailed) failed: {e}");
-                self.state.lock().await.listening = false;
-                return;
+                return true;
             }
         };
         let mut prov_pbc_resp = p2p.receive_signal("ProvisionDiscoveryPBCResponse").await.ok();
         let mut prov_fail = p2p.receive_signal("ProvisionDiscoveryFailure").await.ok();
+        let mut iface_props_changed = iface_proxy.receive_signal("PropertiesChanged").await.ok();
+        let mut iface_removed = match wpa_proxy.as_ref() {
+            Some(wpa) => wpa.receive_signal("InterfaceRemoved").await.ok(),
+            None => None,
+        };
         debug!("Subscribed to all P2PDevice D-Bus signals on {}", iface_path.as_str());
 
-        let mut listen_refresh = tokio::time::interval(Duration::from_secs(90));
+        let mut listen_refresh =
+            tokio::time::interval(Duration::from_secs(P2P_LISTEN_INTERVAL_SECS));
         listen_refresh.tick().await;
 
         loop {
             tokio::select! {
-                _ = &mut *stop_rx => break,
+                _ = &mut *stop_rx => return false,
                 _ = listen_refresh.tick() => {
-                    let idle = {
-                        let st = self.state.lock().await;
-                        st.active_group_path.is_none() && st.active_session_id.is_none()
-                    };
-                    if idle {
-                        let _ = p2p.call::<_, _, ()>("Listen", &(120i32,)).await;
+                    if let Err(e) = self.try_listen_if_idle(&p2p, &iface_proxy).await {
+                        warn!("P2P Listen tick failed on {}: {e:#}", iface_path.as_str());
+                        return true;
+                    }
+                }
+                Some(sig) = async {
+                    match iface_props_changed.as_mut() {
+                        Some(s) => s.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Ok(props) = sig.body().deserialize::<HashMap<String, zbus::OwnedVariant>>() {
+                        let scanning_now = props
+                            .get("Scanning")
+                            .and_then(|v| bool::try_from(v.clone()).ok())
+                            .unwrap_or(false);
+                        let state_busy = props
+                            .get("State")
+                            .and_then(|v| String::try_from(v.clone()).ok())
+                            .is_some_and(|s| is_sta_busy_state(&s));
+                        if scanning_now || state_busy {
+                            let idle = {
+                                let st = self.state.lock().await;
+                                st.active_group_path.is_none() && st.active_session_id.is_none()
+                            };
+                            if idle {
+                                debug!("Yielding P2P Listen for STA scan/connect");
+                                let _ = p2p.call::<_, _, ()>("StopFind", &()).await;
+                            }
+                        }
+                    }
+                }
+                Some(sig) = async {
+                    match iface_removed.as_mut() {
+                        Some(s) => s.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Ok(removed) = sig.body().deserialize::<OwnedObjectPath>()
+                        && removed == iface_path
+                    {
+                        warn!("wpa_supplicant removed {}", iface_path.as_str());
+                        return true;
                     }
                 }
                 Some(sig) = prov_pin.next() => {
@@ -817,35 +965,31 @@ impl P2pManager {
                 Some(sig) = grp_fail.next() => {
                     let reason = sig.body().deserialize::<String>().unwrap_or_default();
                     warn!("P2P GroupFormationFailure: {reason}");
-                    let (sid, still_listening) = {
-                        let mut st = self.state.lock().await;
-                        (st.active_session_id.take(), st.listening)
-                    };
+                    let sid = self.state.lock().await.active_session_id.take();
                     if let Some(session_id) = sid {
                         let _ = self.events_tx.send(SysP2pEvent::GroupEnded {
                             session_id,
                             reason: Some(format!("Group formation failed: {reason}")),
                         });
                     }
-                    if still_listening {
-                        let _ = p2p.call::<_, _, ()>("Listen", &(120i32,)).await;
+                    if let Err(e) = self.try_listen_if_idle(&p2p, &iface_proxy).await {
+                        warn!("P2P Listen after GroupFormationFailure failed: {e:#}");
+                        return true;
                     }
                 }
                 Some(sig) = go_neg_fail.next() => {
                     let props = sig.body().deserialize::<HashMap<String, zbus::OwnedVariant>>();
                     warn!("P2P GONegotiationFailure: {props:?}");
-                    let (sid, still_listening) = {
-                        let mut st = self.state.lock().await;
-                        (st.active_session_id.take(), st.listening)
-                    };
+                    let sid = self.state.lock().await.active_session_id.take();
                     if let Some(session_id) = sid {
                         let _ = self.events_tx.send(SysP2pEvent::GroupEnded {
                             session_id,
                             reason: Some("GO negotiation failed".into()),
                         });
                     }
-                    if still_listening {
-                        let _ = p2p.call::<_, _, ()>("Listen", &(120i32,)).await;
+                    if let Err(e) = self.try_listen_if_idle(&p2p, &iface_proxy).await {
+                        warn!("P2P Listen after GONegotiationFailure failed: {e:#}");
+                        return true;
                     }
                 }
                 Some(sig) = wps_fail.next() => {
@@ -870,10 +1014,10 @@ impl P2pManager {
                     warn!("P2P ProvisionDiscoveryFailure status={status}");
                 }
                 Some(_) = grp_finished.next() => {
-                    let (sid, dhcp_stop, still_listening) = {
+                    let (sid, dhcp_stop) = {
                         let mut st = self.state.lock().await;
                         st.active_group_path = None;
-                        (st.active_session_id.take(), st.dhcp_stop_tx.take(), st.listening)
+                        (st.active_session_id.take(), st.dhcp_stop_tx.take())
                     };
                     if let Some(tx) = dhcp_stop {
                         let _ = tx.send(());
@@ -884,13 +1028,13 @@ impl P2pManager {
                             reason: Some("P2P group finished".into()),
                         });
                     }
-                    if still_listening {
-                        let _ = p2p.call::<_, _, ()>("Listen", &(120i32,)).await;
+                    if let Err(e) = self.try_listen_if_idle(&p2p, &iface_proxy).await {
+                        warn!("P2P Listen after GroupFinished failed: {e:#}");
+                        return true;
                     }
                 }
             }
         }
-        self.state.lock().await.listening = false;
     }
 
     async fn handle_invitation_received(
@@ -1154,5 +1298,22 @@ mod tests {
         assert_eq!(pairing_mode_from_wps(Some(0x0008)), PairingMode::PinRequired);
         assert_eq!(pairing_mode_from_wps(Some(0x0100)), PairingMode::PinRequired);
         assert_eq!(pairing_mode_from_wps(Some(0x0188)), PairingMode::PinOrPbc);
+    }
+
+    #[test]
+    fn detects_sta_busy_states() {
+        for busy in [
+            "scanning",
+            "authenticating",
+            "associating",
+            "associated",
+            "4way_handshake",
+            "group_handshake",
+        ] {
+            assert!(is_sta_busy_state(busy), "expected {busy} to be busy");
+        }
+        for idle in ["completed", "disconnected", "inactive", "interface_disabled"] {
+            assert!(!is_sta_busy_state(idle), "expected {idle} to be idle");
+        }
     }
 }

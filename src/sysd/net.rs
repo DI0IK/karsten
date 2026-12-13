@@ -94,7 +94,7 @@ fn read_iface_mac(iface: &str) -> Result<[u8; 6]> {
 
 fn ipv4_checksum(hdr: &[u8]) -> u16 {
     let mut sum: u32 = 0;
-    for chunk in hdr.chunks_exact(2) {
+    for chunk in hdr.as_chunks::<2>().0 {
         sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
     }
     while (sum >> 16) != 0 {
@@ -105,7 +105,7 @@ fn ipv4_checksum(hdr: &[u8]) -> u16 {
 
 fn build_dhcp_ip_udp_packet(dhcp_payload: &[u8]) -> Vec<u8> {
     let udp_len = (8 + dhcp_payload.len()) as u16;
-    let total_len = (20 + udp_len) as u16;
+    let total_len = 20 + udp_len;
     let mut pkt = vec![0u8; total_len as usize];
 
     // IPv4 header
