@@ -20,6 +20,10 @@ pub struct Fmp4Muxer {
     height: u32,
 }
 
+// Safety: `Fmp4Muxer` exclusively owns its FFmpeg contexts and `Fmp4Broadcaster` is `Send + Sync`;
+// all operations require `&mut self`, so synchronized access across threads (e.g. via `Mutex`) is safe.
+unsafe impl Send for Fmp4Muxer {}
+
 unsafe extern "C" fn avio_write_cb(
     opaque: *mut std::ffi::c_void,
     buf: *const u8,

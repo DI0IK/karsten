@@ -31,7 +31,7 @@ hkdf = "0.13"
 libc = "0.2"
 mdns-sd = "0.22"
 num-bigint = "0.5"
-pipewire = "0.10"
+pipewire = { version = "0.10", features = ["v0_3_49"] }
 plist = "1"
 pollster = "0.4"
 prost = "0.14"

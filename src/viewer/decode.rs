@@ -14,8 +14,9 @@ use ffmpeg::software::resampling;
 use ffmpeg::software::scaling::{Context as SwsContext, Flags as SwsFlags};
 use tracing::{debug, info, warn};
 
+use crate::media::audio_ring::AudioRingProducer;
 use crate::media::ts_rtp_recv::TsRtpReceiver;
-use crate::viewer::audio::{PLAYBACK_CHANNELS, PLAYBACK_SAMPLE_RATE, SharedPlaybackBuffer};
+use crate::viewer::audio::{PLAYBACK_CHANNELS, PLAYBACK_SAMPLE_RATE};
 
 #[derive(Clone)]
 pub struct YuvFrame {
@@ -62,7 +63,7 @@ pub fn run_demux_decode(
     peer_ip: Option<IpAddr>,
     stop: Arc<AtomicBool>,
     frame_tx: std::sync::mpsc::SyncSender<YuvFrame>,
-    audio_buf: Option<SharedPlaybackBuffer>,
+    mut audio_prod: Option<AudioRingProducer>,
 ) -> Result<()> {
     ffmpeg::init().context("Failed to initialize FFmpeg")?;
 
@@ -121,12 +122,21 @@ pub fn run_demux_decode(
             .best(ffmpeg::media::Type::Audio)
             .map(|s| s.index());
 
-        let mut video_dec = if let Some(idx) = video_stream_idx {
-            let stream = ictx.stream(idx).unwrap();
-            let ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
-            Some(ctx.decoder().video()?)
+        let (video_tx, vdec_thread) = if let Some(idx) = video_stream_idx {
+            let params = ictx.stream(idx).unwrap().parameters();
+            let (tx, rx) = std::sync::mpsc::sync_channel::<ffmpeg::Packet>(64);
+            let stop_v = Arc::clone(&stop);
+            let handle = std::thread::Builder::new()
+                .name("karsten-viewer-vdec".into())
+                .spawn(move || {
+                    if let Err(e) = run_video_decode(params, rx, frame_tx, stop_v) {
+                        warn!("Video decode thread exited: {e:#}");
+                    }
+                })
+                .context("Failed to spawn video decode thread")?;
+            (Some(tx), Some(handle))
         } else {
-            None
+            (None, None)
         };
 
         let mut audio_dec = if let Some(idx) = audio_stream_idx {
@@ -137,10 +147,7 @@ pub fn run_demux_decode(
             None
         };
 
-        let mut sws: Option<(u32, u32, Pixel, SwsContext)> = None;
         let mut swr: Option<resampling::Context> = None;
-
-        let mut decoded_video = ffmpeg::frame::Video::empty();
         let mut decoded_audio = ffmpeg::frame::Audio::empty();
 
         info!(
@@ -153,39 +160,13 @@ pub fn run_demux_decode(
             }
             let idx = stream.index();
             if Some(idx) == video_stream_idx {
-                if let Some(dec) = video_dec.as_mut()
-                    && dec.send_packet(&packet).is_ok()
+                if let Some(tx) = video_tx.as_ref()
+                    && tx.send(packet).is_err()
                 {
-                    while dec.receive_frame(&mut decoded_video).is_ok() {
-                        let w = decoded_video.width();
-                        let h = decoded_video.height();
-                        let fmt = decoded_video.format();
-                        if w == 0 || h == 0 {
-                            continue;
-                        }
-                        let needs_new = sws
-                            .as_ref()
-                            .is_none_or(|(sw, sh, sf, _)| *sw != w || *sh != h || *sf != fmt);
-                        if needs_new {
-                            let ctx = SwsContext::get(
-                                fmt,
-                                w,
-                                h,
-                                Pixel::YUV420P,
-                                w,
-                                h,
-                                SwsFlags::BILINEAR,
-                            )?;
-                            sws = Some((w, h, fmt, ctx));
-                        }
-                        let mut yuv = ffmpeg::frame::Video::empty();
-                        sws.as_mut().unwrap().3.run(&decoded_video, &mut yuv)?;
-                        let frame = extract_yuv420p(&yuv, w, h);
-                        let _ = frame_tx.try_send(frame);
-                    }
+                    break;
                 }
             } else if Some(idx) == audio_stream_idx
-                && let (Some(dec), Some(abuf)) = (audio_dec.as_mut(), audio_buf.as_ref())
+                && let (Some(dec), Some(prod)) = (audio_dec.as_mut(), audio_prod.as_mut())
                 && dec.send_packet(&packet).is_ok()
             {
                 while dec.receive_frame(&mut decoded_audio).is_ok() {
@@ -213,22 +194,68 @@ pub fn run_demux_decode(
                                 data.as_ptr() as *const f32,
                                 byte_len / 4,
                             );
-                            let mut q = abuf.lock().unwrap_or_else(|e| e.into_inner());
-                            // Cap audio latency to ~250ms, dropping whole stereo frames.
-                            let ch = PLAYBACK_CHANNELS as usize;
-                            let max_cap = (PLAYBACK_SAMPLE_RATE as usize / 4) * ch;
-                            let excess = (q.len() + floats.len()).saturating_sub(max_cap);
-                            let drop_n = (excess.div_ceil(ch) * ch).min(q.len());
-                            q.drain(..drop_n);
-                            q.extend(floats);
+                            prod.push_slice(floats);
                         }
                     }
                 }
             }
         }
+
+        drop(video_tx);
+        if let Some(t) = vdec_thread {
+            let _ = t.join();
+        }
     }
 
     debug!("Demux/decode thread exited");
+    Ok(())
+}
+
+fn run_video_decode(
+    params: ffmpeg::codec::Parameters,
+    packet_rx: std::sync::mpsc::Receiver<ffmpeg::Packet>,
+    frame_tx: std::sync::mpsc::SyncSender<YuvFrame>,
+    stop: Arc<AtomicBool>,
+) -> Result<()> {
+    let ctx = ffmpeg::codec::context::Context::from_parameters(params)?;
+    let mut video_dec = ctx.decoder().video()?;
+    let mut sws: Option<(u32, u32, Pixel, SwsContext)> = None;
+    let mut decoded_video = ffmpeg::frame::Video::empty();
+
+    while let Ok(packet) = packet_rx.recv() {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if video_dec.send_packet(&packet).is_ok() {
+            while video_dec.receive_frame(&mut decoded_video).is_ok() {
+                let w = decoded_video.width();
+                let h = decoded_video.height();
+                let fmt = decoded_video.format();
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                let needs_new = sws
+                    .as_ref()
+                    .is_none_or(|(sw, sh, sf, _)| *sw != w || *sh != h || *sf != fmt);
+                if needs_new {
+                    let sws_ctx = SwsContext::get(
+                        fmt,
+                        w,
+                        h,
+                        Pixel::YUV420P,
+                        w,
+                        h,
+                        SwsFlags::BILINEAR,
+                    )?;
+                    sws = Some((w, h, fmt, sws_ctx));
+                }
+                let mut yuv = ffmpeg::frame::Video::empty();
+                sws.as_mut().unwrap().3.run(&decoded_video, &mut yuv)?;
+                let frame = extract_yuv420p(&yuv, w, h);
+                let _ = frame_tx.try_send(frame);
+            }
+        }
+    }
     Ok(())
 }
 

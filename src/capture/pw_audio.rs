@@ -1,7 +1,6 @@
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::{Arc, OnceLock};
+use std::thread::{JoinHandle, Thread};
 
 use anyhow::{Context, Result};
 use pipewire as pw;
@@ -9,14 +8,23 @@ use pw::spa;
 use spa::param::audio::{AudioFormat, AudioInfoRaw};
 use tracing::{debug, info, warn};
 
+use crate::media::audio_ring::{AudioRingConsumer, AudioRingProducer, spsc_ring};
+
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u32 = 2;
 
-/// Thread-safe ring buffer of interleaved f32le stereo samples at 48 kHz.
-pub type SharedAudioBuffer = Arc<Mutex<VecDeque<f32>>>;
+/// Ring buffer capacity (~1.36 s at 48 kHz stereo when rounded to power of two).
+const CAPTURE_RING_MIN_FLOATS: usize = (AUDIO_SAMPLE_RATE as usize) * (AUDIO_CHANNELS as usize);
+const WAKE_THRESHOLD_FLOATS: usize = 1024 * (AUDIO_CHANNELS as usize);
+
+pub struct AudioCaptureInput {
+    pub consumer: AudioRingConsumer,
+    pub wake_thread: Arc<OnceLock<Thread>>,
+}
 
 pub struct PipeWireAudioCapture {
-    pub samples: SharedAudioBuffer,
+    consumer: Option<AudioRingConsumer>,
+    wake_thread: Arc<OnceLock<Thread>>,
     stop: Arc<AtomicBool>,
     quit_tx: Option<pw::channel::Sender<()>>,
     thread: Option<JoinHandle<()>>,
@@ -25,20 +33,19 @@ pub struct PipeWireAudioCapture {
 impl PipeWireAudioCapture {
     pub fn start() -> Result<Self> {
         pw::init();
-        let samples: SharedAudioBuffer = Arc::new(Mutex::new(VecDeque::with_capacity(
-            (AUDIO_SAMPLE_RATE as usize) * (AUDIO_CHANNELS as usize),
-        )));
+        let (producer, consumer) = spsc_ring(CAPTURE_RING_MIN_FLOATS);
+        let wake_thread = Arc::new(OnceLock::new());
         let stop = Arc::new(AtomicBool::new(false));
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
 
-        let samples_t = Arc::clone(&samples);
+        let wake_t = Arc::clone(&wake_thread);
         let stop_t = Arc::clone(&stop);
 
         let thread = std::thread::Builder::new()
             .name("karsten-pw-audio".into())
             .spawn(move || {
-                if let Err(e) = run_pw_audio_loop(samples_t, stop_t, quit_rx, ready_tx) {
+                if let Err(e) = run_pw_audio_loop(producer, wake_t, stop_t, quit_rx, ready_tx) {
                     warn!("PipeWire audio capture exited: {e:#}");
                 }
             })
@@ -46,7 +53,8 @@ impl PipeWireAudioCapture {
 
         match ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
             Ok(Ok(())) => Ok(Self {
-                samples,
+                consumer: Some(consumer),
+                wake_thread,
                 stop,
                 quit_tx: Some(quit_tx),
                 thread: Some(thread),
@@ -65,8 +73,22 @@ impl PipeWireAudioCapture {
         }
     }
 
+    pub fn take_input(&mut self) -> Option<AudioCaptureInput> {
+        self.consumer.take().map(|consumer| AudioCaptureInput {
+            consumer,
+            wake_thread: Arc::clone(&self.wake_thread),
+        })
+    }
+
     pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.wake_thread.get() {
+            t.unpark();
+        }
         if let Some(tx) = self.quit_tx.take() {
             let _ = tx.send(());
         }
@@ -78,18 +100,13 @@ impl PipeWireAudioCapture {
 
 impl Drop for PipeWireAudioCapture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(tx) = self.quit_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.stop_inner();
     }
 }
 
 fn run_pw_audio_loop(
-    samples_buf: SharedAudioBuffer,
+    mut producer: AudioRingProducer,
+    wake_thread: Arc<OnceLock<Thread>>,
     stop: Arc<AtomicBool>,
     quit_rx: pw::channel::Receiver<()>,
     ready_tx: std::sync::mpsc::Sender<Result<()>>,
@@ -110,6 +127,7 @@ fn run_pw_audio_loop(
         *pw::keys::MEDIA_CATEGORY => "Capture",
         *pw::keys::MEDIA_ROLE => "Screen",
         *pw::keys::STREAM_CAPTURE_SINK => "true",
+        *pw::keys::NODE_LATENCY => "512/48000",
     };
 
     let stream = pw::stream::StreamRc::new(core, "karsten-audio-capture", props)
@@ -123,9 +141,10 @@ fn run_pw_audio_loop(
         .state_changed(move |_, _, old, new| {
             debug!("PipeWire audio stream state: {old:?} -> {new:?}");
             if (matches!(new, pw::stream::StreamState::Error(_)) || stop_cb.load(Ordering::Relaxed))
-                && let Some(ml) = mainloop_weak.upgrade() {
-                    ml.quit();
-                }
+                && let Some(ml) = mainloop_weak.upgrade()
+            {
+                ml.quit();
+            }
         })
         .process(move |stream, _| {
             if stop.load(Ordering::Relaxed) {
@@ -136,26 +155,35 @@ fn run_pw_audio_loop(
                 if let Some(data) = datas.first_mut() {
                     let offset = data.chunk().offset() as usize;
                     let size = data.chunk().size() as usize;
-                    if size >= 4
-                        && let Some(slice) = data.data() {
-                            let start = offset.min(slice.len());
-                            let end = start.saturating_add(size).min(slice.len());
-                            let valid = &slice[start..end];
-                            let floats: Vec<f32> = valid
-                                .as_chunks::<4>().0.iter()
-                                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                                .collect();
-                            if !floats.is_empty()
-                                && let Ok(mut q) = samples_buf.try_lock() {
-                                    // Cap buffer at ~500ms, dropping whole stereo frames.
-                                    let ch = AUDIO_CHANNELS as usize;
-                                    let max_samples = (AUDIO_SAMPLE_RATE as usize) * ch / 2;
-                                    let excess = (q.len() + floats.len()).saturating_sub(max_samples);
-                                    let drop_n = (excess.div_ceil(ch) * ch).min(q.len());
-                                    q.drain(..drop_n);
-                                    q.extend(floats);
-                                }
+                    let frame_bytes = (AUDIO_CHANNELS as usize) * std::mem::size_of::<f32>();
+                    if size >= frame_bytes
+                        && let Some(slice) = data.data()
+                    {
+                        let start = offset.min(slice.len());
+                        let end = start.saturating_add(size).min(slice.len());
+                        let valid_len = ((end - start) / frame_bytes) * frame_bytes;
+                        let valid = &slice[start..start + valid_len];
+
+                        let mut stack = [0.0f32; 512];
+                        let mut idx = 0usize;
+                        for c in valid.as_chunks::<4>().0 {
+                            stack[idx] = f32::from_le_bytes(*c);
+                            idx += 1;
+                            if idx == stack.len() {
+                                producer.push_slice(&stack[..idx]);
+                                idx = 0;
+                            }
                         }
+                        if idx > 0 {
+                            producer.push_slice(&stack[..idx]);
+                        }
+
+                        if producer.available_read() >= WAKE_THRESHOLD_FLOATS
+                            && let Some(t) = wake_thread.get()
+                        {
+                            t.unpark();
+                        }
+                    }
                 }
             }
         })

@@ -80,21 +80,21 @@ pub fn run_viewer(
         (Some(ip), Some(up)) => Some(UibcSender::connect(ip, up)),
         _ => None,
     };
-    let playback = match PipeWireAudioPlayback::start() {
+    let mut playback = match PipeWireAudioPlayback::start() {
         Ok(p) => Some(p),
         Err(e) => {
             warn!("Audio playback unavailable: {e:#}");
             None
         }
     };
-    let audio_buf = playback.as_ref().map(|p| Arc::clone(&p.samples));
+    let audio_prod = playback.as_mut().and_then(|p| p.take_producer());
 
     let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<YuvFrame>(4);
     let stop_dec = Arc::clone(&stop);
     let dec_thread = std::thread::Builder::new()
         .name("karsten-viewer-decode".into())
         .spawn(move || {
-            if let Err(e) = run_demux_decode(port, peer, stop_dec, frame_tx, audio_buf) {
+            if let Err(e) = run_demux_decode(port, peer, stop_dec, frame_tx, audio_prod) {
                 warn!("Decoder exited: {e:#}");
             }
         })?;

@@ -1,3 +1,4 @@
+pub mod audio_ring;
 pub mod encoder;
 pub mod fmp4_http;
 pub mod fmp4_muxer;
@@ -121,7 +122,7 @@ pub fn start_pipeline(
     let latest_frame = Arc::clone(&pw_capture.latest_frame);
     let crop = capture.crop;
 
-    let pw_audio = if audio {
+    let mut pw_audio = if audio {
         match PipeWireAudioCapture::start() {
             Ok(pa) => Some(pa),
             Err(e) => {
@@ -132,7 +133,7 @@ pub fn start_pipeline(
     } else {
         None
     };
-    let audio_buf = pw_audio.as_ref().map(|pa| Arc::clone(&pa.samples));
+    let audio_input = pw_audio.as_mut().and_then(|pa| pa.take_input());
 
     let force_idr = Arc::new(AtomicBool::new(true));
     let stop = Arc::new(AtomicBool::new(false));
@@ -145,7 +146,7 @@ pub fn start_pipeline(
         .spawn(move || {
             encoder::run_encode_loop(
                 latest_frame,
-                audio_buf,
+                audio_input,
                 crop,
                 encode_target,
                 width,

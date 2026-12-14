@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,7 @@ use ffmpeg::software::scaling::{Context as SwsContext, Flags as SwsFlags};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::capture::pw_audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, SharedAudioBuffer};
+use crate::capture::pw_audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioCaptureInput};
 use crate::capture::pw_capture::{CapturePixelFormat, RawFrame, SharedFrame};
 use crate::media::fmp4_http::Fmp4Broadcaster;
 use crate::media::fmp4_muxer::Fmp4Muxer;
@@ -89,7 +89,7 @@ pub fn fit_aspect_even(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, 
 #[allow(clippy::too_many_arguments)]
 pub fn run_encode_loop(
     latest_frame: SharedFrame,
-    audio_buf: Option<SharedAudioBuffer>,
+    audio_input: Option<AudioCaptureInput>,
     crop: Option<CropRect>,
     target: EncodeTarget,
     width: u32,
@@ -101,7 +101,7 @@ pub fn run_encode_loop(
 ) {
     if let Err(e) = encode_loop_inner(
         latest_frame,
-        audio_buf,
+        audio_input,
         crop,
         target,
         width,
@@ -173,7 +173,7 @@ struct SwsState {
 #[allow(clippy::too_many_arguments)]
 fn encode_loop_inner(
     latest_frame: SharedFrame,
-    audio_buf: Option<SharedAudioBuffer>,
+    audio_input: Option<AudioCaptureInput>,
     crop: Option<CropRect>,
     target: EncodeTarget,
     width: u32,
@@ -197,8 +197,8 @@ fn encode_loop_inner(
     };
     let _ = encoder_name_tx.send(enc_name.clone());
 
-    let audio_enabled = audio_buf.is_some();
-    let mut aac_enc = if audio_enabled {
+    let audio_enabled = audio_input.is_some();
+    let aac_enc = if audio_enabled {
         match open_aac_encoder() {
             Ok(enc) => Some(enc),
             Err(e) => {
@@ -210,7 +210,7 @@ fn encode_loop_inner(
         None
     };
 
-    let mut sink = match target {
+    let sink = Arc::new(Mutex::new(match target {
         EncodeTarget::RtpUdp { peer_ip, rtp_port } => {
             info!("Started FFmpeg {enc_name} -> MPEG-TS/RTP to {peer_ip}:{rtp_port}");
             OutputSink::RtpUdp(TsRtpSender::connect(&peer_ip, rtp_port, aac_enc.is_some())?)
@@ -223,7 +223,7 @@ fn encode_loop_inner(
             info!("Started FFmpeg {enc_name} -> AirPlay mirror stream");
             OutputSink::AirPlayMirror(frame_tx, width, height)
         }
-    };
+    }));
 
     let mut sws: Option<SwsState> = None;
     let mut nv12_frame = ffmpeg::frame::Video::new(Pixel::NV12, width, height);
@@ -238,6 +238,24 @@ fn encode_loop_inner(
     let mut next_tick = start;
     let mut last_sent = start - keepalive_period;
     let mut frame_idx: u64 = 0;
+
+    let audio_thread = if let (Some(input), Some(a_enc)) = (audio_input, aac_enc) {
+        let wake = Arc::clone(&input.wake_thread);
+        let sink_a = Arc::clone(&sink);
+        let stop_a = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("karsten-audio-enc".into())
+            .spawn(move || {
+                if let Err(e) = run_audio_encode_loop(input, a_enc, sink_a, start, stop_a) {
+                    warn!("Audio encode loop exited with error: {e:#}");
+                }
+            })
+            .context("Failed to spawn audio encode thread")?;
+        let _ = wake.set(handle.thread().clone());
+        Some(handle)
+    } else {
+        None
+    };
 
     // Per-second bottleneck telemetry
     let mut stat_window_start = Instant::now();
@@ -284,16 +302,12 @@ fn encode_loop_inner(
             last_sent = Instant::now();
 
             let (enc_us, recv_us, send_us, bytes, idrs) =
-                encode_and_send(&mut backend, &mut nv12_frame, pts_90k, is_idr_req, &mut sink)?;
+                encode_and_send(&mut backend, &mut nv12_frame, pts_90k, is_idr_req, &sink)?;
             stat_encode_us += enc_us + recv_us;
             stat_send_us += send_us;
             stat_bytes += bytes;
             stat_idrs += idrs;
             stat_frames += 1;
-        }
-
-        if let (Some(buf), Some(a_enc)) = (&audio_buf, &mut aac_enc) {
-            drain_and_send_audio(buf, a_enc, &mut sink, start)?;
         }
 
         let elapsed = stat_window_start.elapsed();
@@ -323,6 +337,11 @@ fn encode_loop_inner(
         } else {
             next_tick = now;
         }
+    }
+
+    if let Some(t) = audio_thread {
+        t.thread().unpark();
+        let _ = t.join();
     }
 
     Ok(())
@@ -481,56 +500,79 @@ fn open_aac_encoder() -> Result<ffmpeg::encoder::Audio> {
     Ok(enc)
 }
 
-fn drain_and_send_audio(
-    buf: &SharedAudioBuffer,
-    enc: &mut ffmpeg::encoder::Audio,
-    sink: &mut OutputSink,
+fn run_audio_encode_loop(
+    mut input: AudioCaptureInput,
+    mut enc: ffmpeg::encoder::Audio,
+    sink: Arc<Mutex<OutputSink>>,
     start: Instant,
+    stop: Arc<AtomicBool>,
 ) -> Result<()> {
     const AAC_FRAME_SAMPLES: usize = 1024;
-    let needed = AAC_FRAME_SAMPLES * (AUDIO_CHANNELS as usize);
+    const NEEDED_FLOATS: usize = AAC_FRAME_SAMPLES * (AUDIO_CHANNELS as usize);
+    const PTS_PER_FRAME_90K: u64 = (AAC_FRAME_SAMPLES as u64 * 90_000) / AUDIO_SAMPLE_RATE as u64;
+    const RESYNC_THRESHOLD_90K: u64 = 9_000; // 100 ms
 
-    loop {
-        let chunk: Option<Vec<f32>> = {
-            let mut q = buf.lock().unwrap();
-            if q.len() >= needed {
-                Some(q.drain(..needed).collect())
-            } else {
-                None
+    let mut interleaved = [0.0f32; NEEDED_FLOATS];
+    let mut frame = ffmpeg::frame::Audio::new(
+        ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar),
+        AAC_FRAME_SAMPLES,
+        ffmpeg::ChannelLayout::STEREO,
+    );
+    frame.set_rate(AUDIO_SAMPLE_RATE);
+    let mut pkt = ffmpeg::Packet::empty();
+
+    let mut anchor_pts_90k: Option<u64> = None;
+    let mut frames_since_anchor: u64 = 0;
+
+    while !stop.load(Ordering::Acquire) {
+        let mut encoded_any = false;
+        while input.consumer.pop_exact(&mut interleaved) {
+            encoded_any = true;
+            {
+                let left = frame.plane_mut::<f32>(0);
+                for (i, sample) in left.iter_mut().take(AAC_FRAME_SAMPLES).enumerate() {
+                    *sample = interleaved[i * 2];
+                }
             }
-        };
-        let Some(interleaved) = chunk else {
-            break;
-        };
+            {
+                let right = frame.plane_mut::<f32>(1);
+                for (i, sample) in right.iter_mut().take(AAC_FRAME_SAMPLES).enumerate() {
+                    *sample = interleaved[i * 2 + 1];
+                }
+            }
 
-        let mut frame = ffmpeg::frame::Audio::new(
-            ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar),
-            AAC_FRAME_SAMPLES,
-            ffmpeg::ChannelLayout::STEREO,
-        );
-        frame.set_rate(AUDIO_SAMPLE_RATE);
+            let wall_pts_90k = start.elapsed().as_micros() as u64 * 90 / 1000;
+            let pts_90k = match anchor_pts_90k {
+                Some(base) => {
+                    let expected = base + frames_since_anchor * PTS_PER_FRAME_90K;
+                    if wall_pts_90k.abs_diff(expected) > RESYNC_THRESHOLD_90K {
+                        anchor_pts_90k = Some(wall_pts_90k);
+                        frames_since_anchor = 1;
+                        wall_pts_90k
+                    } else {
+                        frames_since_anchor += 1;
+                        expected
+                    }
+                }
+                None => {
+                    anchor_pts_90k = Some(wall_pts_90k);
+                    frames_since_anchor = 1;
+                    wall_pts_90k
+                }
+            };
 
-        {
-            let left = frame.plane_mut::<f32>(0);
-            for (i, sample) in left.iter_mut().take(AAC_FRAME_SAMPLES).enumerate() {
-                *sample = interleaved[i * 2];
+            frame.set_pts(Some(pts_90k as i64));
+            enc.send_frame(&frame)?;
+
+            while enc.receive_packet(&mut pkt).is_ok() {
+                if let Some(data) = pkt.data() {
+                    let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.send_audio(data, pts_90k)?;
+                }
             }
         }
-        {
-            let right = frame.plane_mut::<f32>(1);
-            for (i, sample) in right.iter_mut().take(AAC_FRAME_SAMPLES).enumerate() {
-                *sample = interleaved[i * 2 + 1];
-            }
-        }
-        let pts_90k = start.elapsed().as_micros() as u64 * 90 / 1000;
-        frame.set_pts(Some(pts_90k as i64));
-        enc.send_frame(&frame)?;
-
-        let mut pkt = ffmpeg::Packet::empty();
-        while enc.receive_packet(&mut pkt).is_ok() {
-            if let Some(data) = pkt.data() {
-                sink.send_audio(data, pts_90k)?;
-            }
+        if !encoded_any {
+            std::thread::park_timeout(Duration::from_millis(10));
         }
     }
     Ok(())
@@ -624,7 +666,7 @@ fn encode_and_send(
     sw_frame: &mut ffmpeg::frame::Video,
     pts_90k: u64,
     want_idr: bool,
-    sink: &mut OutputSink,
+    sink: &Arc<Mutex<OutputSink>>,
 ) -> Result<(u64, u64, u64, u64, u64)> {
     let t_enc = Instant::now();
     match backend {
@@ -684,7 +726,7 @@ fn encode_and_send(
 fn drain_packets(
     enc: &mut ffmpeg::encoder::Video,
     fallback_pts: u64,
-    sink: &mut OutputSink,
+    sink: &Arc<Mutex<OutputSink>>,
 ) -> Result<(u64, u64, u64, u64)> {
     let mut pkt = ffmpeg::Packet::empty();
     let mut total_bytes = 0u64;
@@ -707,7 +749,10 @@ fn drain_packets(
             }
             total_bytes += data.len() as u64;
             let t_s = Instant::now();
-            sink.send_video(data, pts, is_idr)?;
+            {
+                let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                guard.send_video(data, pts, is_idr)?;
+            }
             send_us += t_s.elapsed().as_micros() as u64;
         }
     }
