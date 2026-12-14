@@ -1,5 +1,7 @@
+use std::collections::VecDeque;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr, TcpStream as StdTcpStream};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -114,15 +116,23 @@ pub fn encode_uibc_scroll_packet(vertical: bool, amount: i16) -> Vec<u8> {
     wrap_uibc_generic_ie(ie_id, &amount.to_be_bytes())
 }
 
+#[derive(Default)]
+struct UibcQueue {
+    critical: VecDeque<Vec<u8>>,
+    pending_move: Option<Vec<u8>>,
+    closed: bool,
+}
+
 /// Non-blocking UIBC TCP client used by `karsten viewer` to forward input to the Source.
 pub struct UibcSender {
-    tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    state: Arc<(Mutex<UibcQueue>, Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl UibcSender {
     pub fn connect(peer_ip: IpAddr, port: u16) -> Self {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(128);
+        let state = Arc::new((Mutex::new(UibcQueue::default()), Condvar::new()));
+        let state_t = Arc::clone(&state);
         let thread = std::thread::Builder::new()
             .name("karsten-uibc-tx".into())
             .spawn(move || {
@@ -139,7 +149,21 @@ impl UibcSender {
                         return;
                     }
                 };
-                while let Ok(pkt) = rx.recv() {
+                let (lock, cvar) = &*state_t;
+                loop {
+                    let pkt = {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.critical.is_empty() && q.pending_move.is_none() && !q.closed {
+                            q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if let Some(p) = q.critical.pop_front() {
+                            p
+                        } else if let Some(p) = q.pending_move.take() {
+                            p
+                        } else {
+                            break;
+                        }
+                    };
                     if let Err(e) = stream.write_all(&pkt) {
                         debug!("UIBC write failed ({addr}): {e}");
                         break;
@@ -147,22 +171,34 @@ impl UibcSender {
                 }
             })
             .ok();
-        Self {
-            tx: Some(tx),
-            thread,
-        }
+        Self { state, thread }
     }
 
+    /// Queue a critical UIBC packet (Down, Up, Key, Scroll) that must not be dropped.
     pub fn send_packet(&self, pkt: Vec<u8>) {
-        if let Some(tx) = self.tx.as_ref() {
-            let _ = tx.try_send(pkt);
-        }
+        let (lock, cvar) = &*self.state;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.critical.push_back(pkt);
+        cvar.notify_one();
+    }
+
+    /// Queue a coalesced pointer-move packet; supersedes any unsent move packet.
+    pub fn send_move(&self, pkt: Vec<u8>) {
+        let (lock, cvar) = &*self.state;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.pending_move = Some(pkt);
+        cvar.notify_one();
     }
 }
 
 impl Drop for UibcSender {
     fn drop(&mut self) {
-        self.tx.take();
+        let (lock, cvar) = &*self.state;
+        {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.closed = true;
+        }
+        cvar.notify_all();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

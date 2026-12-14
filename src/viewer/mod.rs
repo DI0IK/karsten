@@ -117,6 +117,7 @@ pub fn run_viewer(
         frame_size: (1920, 1080),
         cursor_pos: None,
         left_pressed: false,
+        last_pointer_pos: None,
     };
     let res = event_loop.run_app(&mut app);
 
@@ -154,6 +155,7 @@ struct ViewerApp {
     frame_size: (u32, u32),
     cursor_pos: Option<(f64, f64)>,
     left_pressed: bool,
+    last_pointer_pos: Option<(u16, u16)>,
 }
 
 impl ViewerApp {
@@ -429,9 +431,10 @@ impl ApplicationHandler for ViewerApp {
                 self.cursor_pos = Some((position.x, position.y));
                 if self.left_pressed
                     && let Some(uibc) = self.uibc.as_ref()
-                    && let Some((x, y)) = self.map_cursor(position.x, position.y)
+                    && let Some((x, y)) = self.map_cursor(position.x, position.y, true)
                 {
-                    uibc.send_packet(encode_uibc_pointer_packet(2, 0, x, y));
+                    self.last_pointer_pos = Some((x, y));
+                    uibc.send_move(encode_uibc_pointer_packet(2, 0, x, y));
                 }
             }
             WindowEvent::MouseInput {
@@ -439,13 +442,36 @@ impl ApplicationHandler for ViewerApp {
                 button: MouseButton::Left,
                 ..
             } => {
-                self.left_pressed = state == ElementState::Pressed;
-                if let Some(uibc) = self.uibc.as_ref()
-                    && let Some((cx, cy)) = self.cursor_pos
-                    && let Some((x, y)) = self.map_cursor(cx, cy)
-                {
-                    let ie_id = if state == ElementState::Pressed { 0 } else { 1 };
-                    uibc.send_packet(encode_uibc_pointer_packet(ie_id, 0, x, y));
+                if state == ElementState::Pressed {
+                    if let Some((cx, cy)) = self.cursor_pos
+                        && let Some((x, y)) = self.map_cursor(cx, cy, false)
+                    {
+                        self.left_pressed = true;
+                        self.last_pointer_pos = Some((x, y));
+                        if let Some(uibc) = self.uibc.as_ref() {
+                            uibc.send_packet(encode_uibc_pointer_packet(0, 0, x, y));
+                        }
+                    }
+                } else if self.left_pressed {
+                    self.left_pressed = false;
+                    let pos = self
+                        .cursor_pos
+                        .and_then(|(cx, cy)| self.map_cursor(cx, cy, true))
+                        .or(self.last_pointer_pos.take());
+                    self.last_pointer_pos = None;
+                    if let (Some(uibc), Some((x, y))) = (self.uibc.as_ref(), pos) {
+                        uibc.send_packet(encode_uibc_pointer_packet(1, 0, x, y));
+                    }
+                }
+            }
+            WindowEvent::Focused(false) => {
+                if self.left_pressed {
+                    self.left_pressed = false;
+                    if let (Some(uibc), Some((x, y))) =
+                        (self.uibc.as_ref(), self.last_pointer_pos.take())
+                    {
+                        uibc.send_packet(encode_uibc_pointer_packet(1, 0, x, y));
+                    }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -463,20 +489,35 @@ impl ApplicationHandler for ViewerApp {
                 }
             }
             WindowEvent::Touch(touch) => {
-                if let Some(uibc) = self.uibc.as_ref()
-                    && let Some((x, y)) = self.map_cursor(touch.location.x, touch.location.y)
-                {
-                    let ie_id = match touch.phase {
-                        TouchPhase::Started => 0,
-                        TouchPhase::Ended | TouchPhase::Cancelled => 1,
-                        TouchPhase::Moved => 2,
-                    };
-                    uibc.send_packet(encode_uibc_pointer_packet(
-                        ie_id,
-                        (touch.id & 0xFF) as u8,
-                        x,
-                        y,
-                    ));
+                if let Some(uibc) = self.uibc.as_ref() {
+                    let pointer_id = (touch.id & 0xFF) as u8;
+                    match touch.phase {
+                        TouchPhase::Started => {
+                            if let Some((x, y)) =
+                                self.map_cursor(touch.location.x, touch.location.y, false)
+                            {
+                                self.last_pointer_pos = Some((x, y));
+                                uibc.send_packet(encode_uibc_pointer_packet(0, pointer_id, x, y));
+                            }
+                        }
+                        TouchPhase::Moved => {
+                            if let Some((x, y)) =
+                                self.map_cursor(touch.location.x, touch.location.y, true)
+                            {
+                                self.last_pointer_pos = Some((x, y));
+                                uibc.send_move(encode_uibc_pointer_packet(2, pointer_id, x, y));
+                            }
+                        }
+                        TouchPhase::Ended | TouchPhase::Cancelled => {
+                            let pos = self
+                                .map_cursor(touch.location.x, touch.location.y, true)
+                                .or(self.last_pointer_pos.take());
+                            self.last_pointer_pos = None;
+                            if let Some((x, y)) = pos {
+                                uibc.send_packet(encode_uibc_pointer_packet(1, pointer_id, x, y));
+                            }
+                        }
+                    }
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -592,7 +633,7 @@ fn bytemuck_f32(floats: &[f32]) -> &[u8] {
 }
 
 impl ViewerApp {
-    fn map_cursor(&self, pos_x: f64, pos_y: f64) -> Option<(u16, u16)> {
+    fn map_cursor(&self, pos_x: f64, pos_y: f64, clamp_to_frame: bool) -> Option<(u16, u16)> {
         let gpu = self.gpu.as_ref()?;
         map_window_pos_to_frame(
             pos_x,
@@ -603,6 +644,7 @@ impl ViewerApp {
             self.last_scale.1,
             self.frame_size.0,
             self.frame_size.1,
+            clamp_to_frame,
         )
     }
 }
@@ -617,16 +659,22 @@ fn map_window_pos_to_frame(
     sy: f32,
     frame_w: u32,
     frame_h: u32,
+    clamp_to_frame: bool,
 ) -> Option<(u16, u16)> {
     if win_w == 0 || win_h == 0 || sx <= 0.0 || sy <= 0.0 {
         return None;
     }
     let ndc_x = (pos_x / win_w as f64) * 2.0 - 1.0;
     let ndc_y = 1.0 - (pos_y / win_h as f64) * 2.0;
-    let vx = ndc_x / sx as f64;
-    let vy = ndc_y / sy as f64;
+    let mut vx = ndc_x / sx as f64;
+    let mut vy = ndc_y / sy as f64;
     if vx.abs() > 1.0 || vy.abs() > 1.0 {
-        return None;
+        if clamp_to_frame {
+            vx = vx.clamp(-1.0, 1.0);
+            vy = vy.clamp(-1.0, 1.0);
+        } else {
+            return None;
+        }
     }
     let u = ((vx + 1.0) * 0.5).clamp(0.0, 1.0);
     let v = ((1.0 - vy) * 0.5).clamp(0.0, 1.0);
@@ -641,17 +689,17 @@ fn key_to_uibc_code(key: &Key) -> Option<u16> {
         Key::Character(s) => s.chars().next().map(|c| c as u16),
         Key::Named(named) => Some(match named {
             NamedKey::Space => 0x0020,
-            NamedKey::Enter => 0xFF0D,
-            NamedKey::Backspace => 0xFF08,
-            NamedKey::Tab => 0xFF09,
-            NamedKey::Escape => 0xFF1B,
+            NamedKey::Enter => 0x000D,
+            NamedKey::Backspace => 0x0008,
+            NamedKey::Tab => 0x0009,
+            NamedKey::Escape => 0x001B,
             NamedKey::Home => 0xFF50,
             NamedKey::ArrowLeft => 0xFF51,
             NamedKey::ArrowUp => 0xFF52,
             NamedKey::ArrowRight => 0xFF53,
             NamedKey::ArrowDown => 0xFF54,
             NamedKey::End => 0xFF57,
-            NamedKey::Delete => 0xFFFF,
+            NamedKey::Delete => 0x007F,
             _ => return None,
         }),
         _ => None,
@@ -666,10 +714,21 @@ mod tests {
     fn maps_window_pos_accounting_for_letterbox() {
         // 1920x1080 video in 1920x1200 window -> sy = 1080/1200 = 0.9, 60px black bars top/bottom
         let sy = 1080.0 / 1200.0;
-        assert_eq!(map_window_pos_to_frame(960.0, 20.0, 1920, 1200, 1.0, sy, 1920, 1080), None);
+        assert_eq!(map_window_pos_to_frame(960.0, 20.0, 1920, 1200, 1.0, sy, 1920, 1080, false), None);
         assert_eq!(
-            map_window_pos_to_frame(960.0, 600.0, 1920, 1200, 1.0, sy, 1920, 1080),
+            map_window_pos_to_frame(960.0, 20.0, 1920, 1200, 1.0, sy, 1920, 1080, true),
+            Some((960, 0))
+        );
+        assert_eq!(
+            map_window_pos_to_frame(960.0, 600.0, 1920, 1200, 1.0, sy, 1920, 1080, false),
             Some((960, 540))
         );
+    }
+
+    #[test]
+    fn maps_uibc_control_keys_to_ascii() {
+        assert_eq!(key_to_uibc_code(&Key::Named(NamedKey::Backspace)), Some(0x0008));
+        assert_eq!(key_to_uibc_code(&Key::Named(NamedKey::Enter)), Some(0x000D));
+        assert_eq!(key_to_uibc_code(&Key::Named(NamedKey::Delete)), Some(0x007F));
     }
 }
